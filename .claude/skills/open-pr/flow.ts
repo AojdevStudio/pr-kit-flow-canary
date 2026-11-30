@@ -10,7 +10,7 @@
  * trusting a parse. Every other module a spec EXTENDS or INSTANCEs must be a vetted built-in or a repo
  * file next to the spec, read the same way. Then the pinned everystate binary, digest checked, runs
  * each config with a time and memory bound:
- *   Passes  exit 0, and the search finished with no state left on the queue
+ *   Passes  exit 0, and the search found at least one state and finished with none left on the queue
  *   Fails   exit 11 (deadlock), 12 (invariant), or 13 (liveness). A parse or config error is no mutation.
  */
 
@@ -105,15 +105,19 @@ function code(text: string): string {
   return out;
 }
 
-/** Every module name a module file EXTENDS or INSTANCEs, minus modules it defines inside itself. */
+/**
+ * Every module name a module file EXTENDS or INSTANCEs. An INSTANCE may name a module the file defines
+ * inside itself, so those are left out. everystate resolves EXTENDS from files and bundled modules only,
+ * so every EXTENDS name counts.
+ */
 export function modulesOf(text: string): string[] {
   const src = code(text);
   const inner = new Set([...src.matchAll(/-{4,}\s*MODULE\s+(\w+)/g)].slice(1).map((m) => m[1]));
   const names = [
     ...[...src.matchAll(/\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)/g)].flatMap((m) => m[1].split(",").map((x) => x.trim())),
-    ...[...src.matchAll(/\bINSTANCE\s+(\w+)/g)].map((m) => m[1]),
+    ...[...src.matchAll(/\bINSTANCE\s+(\w+)/g)].map((m) => m[1]).filter((n) => !inner.has(n)),
   ];
-  return [...new Set(names)].filter((n) => !inner.has(n));
+  return [...new Set(names)];
 }
 
 class Refused extends Error {}
@@ -142,14 +146,15 @@ async function collect(spec: string, read: ReadFile): Promise<Map<string, string
   return files;
 }
 
-type RunEnd = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "timeout" } | { kind: "memory" } | { kind: "partial"; queue: unknown };
+type RunEnd = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "timeout" } | { kind: "memory" } | { kind: "partial"; queue: unknown } | { kind: "empty" };
 
 /**
  * Whether a run that exited 0 searched every state. With -json, everystate ends on one result object.
  * A spec's Print output is a quoted TLA+ value, so it cannot forge that line. TLCSet("exit", TRUE)
  * stops the search early with exit 0 and states left on the queue, so a pass needs an empty queue.
+ * A spec with no initial state also ends ok, having checked nothing, so a pass needs a state too.
  */
-function finished(tail: string): { done: true } | { done: false; queue: unknown } {
+function finished(tail: string): { done: true } | { done: false; queue: unknown } | { done: false; empty: true } {
   const last = tail.trimEnd().split("\n").at(-1) ?? "";
   let result: unknown;
   try {
@@ -158,7 +163,9 @@ function finished(tail: string): { done: true } | { done: false; queue: unknown 
     return { done: false, queue: "no result line" };
   }
   const fields = typeof result === "object" && result !== null ? new Map(Object.entries(result)) : new Map<string, unknown>();
-  return fields.get("status") === "ok" && fields.get("queue") === 0 ? { done: true } : { done: false, queue: fields.get("queue") ?? "no queue count" };
+  if (fields.get("status") !== "ok" || fields.get("queue") !== 0) return { done: false, queue: fields.get("queue") ?? "no queue count" };
+  const distinct = fields.get("distinct");
+  return typeof distinct === "number" && distinct > 0 ? { done: true } : { done: false, empty: true };
 }
 
 /** Resident memory of a process in bytes, through ps, which Linux and macOS runners both carry. */
@@ -167,7 +174,10 @@ function rss(pid: number): number {
   return Number(r.stdout.toString().trim() || 0) * 1024;
 }
 
-/** Runs one config. Keeps only the last 4 KB of output, so a spec that prints forever cannot fill memory or disk. */
+/**
+ * Runs one config. Keeps only the last 4 KB of each stream, so a spec that prints forever cannot fill memory
+ * or disk. The result line is read from stdout alone.
+ */
 async function runOnce(binary: string, dir: string, spec: string, config: string, limits: Limits): Promise<{ end: RunEnd; tail: string }> {
   const proc = Bun.spawn([binary, "-json", "-config", config, spec], { cwd: dir, env: { PATH: "/usr/bin:/bin", HOME: dir }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   let stopped: RunEnd | undefined;
@@ -177,18 +187,20 @@ async function runOnce(binary: string, dir: string, spec: string, config: string
   };
   const timer = setTimeout(() => stop({ kind: "timeout" }), limits.timeoutMs);
   const watch = setInterval(() => rss(proc.pid) > limits.memoryBytes && stop({ kind: "memory" }), 100);
-  let tail = "";
   const drain = async (stream: ReadableStream<Uint8Array>) => {
     const decoder = new TextDecoder();
-    for await (const chunk of stream) tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4096);
+    let kept = "";
+    for await (const chunk of stream) kept = (kept + decoder.decode(chunk, { stream: true })).slice(-4096);
+    return kept + decoder.decode();
   };
-  const [code] = await Promise.all([proc.exited, drain(proc.stdout), drain(proc.stderr)]);
+  const [code, out, err] = await Promise.all([proc.exited, drain(proc.stdout), drain(proc.stderr)]);
+  const tail = err ? `${err.trimEnd()}\n${out}` : out;
   clearTimeout(timer);
   clearInterval(watch);
   const end: RunEnd = stopped ?? (proc.signalCode ? { kind: "signal", signal: proc.signalCode } : { kind: "exit", code });
   if (end.kind === "exit" && end.code === 0) {
-    const search = finished(tail);
-    if (!search.done) return { end: { kind: "partial", queue: search.queue }, tail };
+    const search = finished(out);
+    if (!search.done) return { end: "empty" in search ? { kind: "empty" } : { kind: "partial", queue: search.queue }, tail };
   }
   return { end, tail };
 }
@@ -197,6 +209,7 @@ function describe(end: RunEnd, limits: Limits): string {
   if (end.kind === "timeout") return `ran past the ${limits.timeoutMs / 1000} s limit`;
   if (end.kind === "memory") return `went over the ${Math.round(limits.memoryBytes / 1024 ** 2)} MB memory limit`;
   if (end.kind === "signal") return `was killed by ${end.signal}`;
+  if (end.kind === "empty") return "searched no states (exit 0, but it found no initial state)";
   if (end.kind === "partial") return `stopped before it searched every state (exit 0, queue ${String(end.queue)})`;
   return `found ${EXIT[end.code] ?? "an unknown result"} (exit ${end.code})`;
 }
