@@ -2,11 +2,15 @@
  * Runs the TLA+ models a PR's Flow section names. check.ts calls it in the pr-kit workflow,
  * which runs on pull_request_target and never checks out or runs the PR's code.
  *
- * A TLA+ spec can be code: everystate runs IOUtils's IOExec for real. So the models come from the
- * API at the PR head, never a checkout, and every module a spec EXTENDS or INSTANCEs must be a
- * vetted standard module or another file of the repo, read the same way. Then the pinned everystate
- * binary, digest checked, runs each config with a time and memory bound:
- *   Passes  exit 0
+ * A TLA+ spec can be code: everystate runs IOUtils's IOExec for real. It binds native code by
+ * module name, to any loaded module called IOUtils, CSV, or Json, wherever its text came from
+ * (src/stdlib.rs apply_overrides, v0.4.3). So the models come from the API at the PR head, never a
+ * checkout. A fetched file that names a refused module anywhere in its text, comments included, is
+ * refused before anything runs: that covers imports, the spec's own name, and inner modules, without
+ * trusting a parse. Every other module a spec EXTENDS or INSTANCEs must be a vetted built-in or a repo
+ * file next to the spec, read the same way. Then the pinned everystate binary, digest checked, runs
+ * each config with a time and memory bound:
+ *   Passes  exit 0, and the search finished with no state left on the queue
  *   Fails   exit 11 (deadlock), 12 (invariant), or 13 (liveness). A parse or config error is no mutation.
  */
 
@@ -34,16 +38,16 @@ const VETTED = new Set([
   "Bitwise", "Combinatorics", "Statistics", "VectorClocks",
 ]);
 /** Modules built into everystate 0.4.3 that are refused, with the reason. A repo file of the same name is refused too. */
-const REFUSED: Record<string, string> = {
-  IOUtils: "runs commands, reads the environment, and reads and writes files",
-  CSV: "reads and writes files",
-  Json: "reads and writes files",
-  CBOR: "reads and writes files",
-  ShiViz: "loads Json, which reads and writes files",
-  ...Object.fromEntries(
-    ["GraphViz", "HTML", "SVG", "Toolbox", "DifferentialEquations", "DyadicRationals", "RealTime", "Quorum", "TLAPS"].map((m) => [m, "is built into everystate but not vetted for this check"]),
+const REFUSED = new Map<string, string>([
+  ["IOUtils", "runs commands, reads the environment, and reads and writes files"],
+  ["CSV", "reads and writes files"],
+  ["Json", "reads and writes files"],
+  ["CBOR", "reads and writes files"],
+  ["ShiViz", "loads Json, which reads and writes files"],
+  ...["GraphViz", "HTML", "SVG", "Toolbox", "DifferentialEquations", "DyadicRationals", "RealTime", "Quorum", "TLAPS"].map(
+    (m): [string, string] => [m, "is built into everystate but not vetted for this check"],
   ),
-};
+]);
 
 export interface Limits {
   timeoutMs: number;
@@ -129,15 +133,33 @@ async function collect(spec: string, read: ReadFile): Promise<Map<string, string
     const text = await read(path);
     if (text === undefined) throw new Refused(`${path}, named by ${from}, is missing at the PR head.`);
     files.set(name, text);
+    const named = text.match(/\w+/g)?.find((word) => REFUSED.has(word));
+    if (named) throw new Refused(`${path} names module ${named}, which ${REFUSED.get(named)}. Nothing ran. Model the flow without it, and keep the name out of comments too.`);
     for (const mod of modulesOf(text)) {
-      if (REFUSED[mod]) throw new Refused(`${path} uses module ${mod}, which ${REFUSED[mod]}. Nothing ran. Model the flow without it.`);
       if (!VETTED.has(mod)) queue.push({ path: posix.join(dir === "." ? "" : dir, `${mod}.tla`), from: path });
     }
   }
   return files;
 }
 
-type RunEnd = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "timeout" } | { kind: "memory" };
+type RunEnd = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "timeout" } | { kind: "memory" } | { kind: "partial"; queue: unknown };
+
+/**
+ * Whether a run that exited 0 searched every state. With -json, everystate ends on one result object.
+ * A spec's Print output is a quoted TLA+ value, so it cannot forge that line. TLCSet("exit", TRUE)
+ * stops the search early with exit 0 and states left on the queue, so a pass needs an empty queue.
+ */
+function finished(tail: string): { done: true } | { done: false; queue: unknown } {
+  const last = tail.trimEnd().split("\n").at(-1) ?? "";
+  let result: unknown;
+  try {
+    result = JSON.parse(last);
+  } catch {
+    return { done: false, queue: "no result line" };
+  }
+  const fields = typeof result === "object" && result !== null ? new Map(Object.entries(result)) : new Map<string, unknown>();
+  return fields.get("status") === "ok" && fields.get("queue") === 0 ? { done: true } : { done: false, queue: fields.get("queue") ?? "no queue count" };
+}
 
 /** Resident memory of a process in bytes, through ps, which Linux and macOS runners both carry. */
 function rss(pid: number): number {
@@ -147,7 +169,7 @@ function rss(pid: number): number {
 
 /** Runs one config. Keeps only the last 4 KB of output, so a spec that prints forever cannot fill memory or disk. */
 async function runOnce(binary: string, dir: string, spec: string, config: string, limits: Limits): Promise<{ end: RunEnd; tail: string }> {
-  const proc = Bun.spawn([binary, "-config", config, spec], { cwd: dir, env: { PATH: "/usr/bin:/bin", HOME: dir }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([binary, "-json", "-config", config, spec], { cwd: dir, env: { PATH: "/usr/bin:/bin", HOME: dir }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   let stopped: RunEnd | undefined;
   const stop = (why: RunEnd) => {
     stopped ??= why;
@@ -164,6 +186,10 @@ async function runOnce(binary: string, dir: string, spec: string, config: string
   clearTimeout(timer);
   clearInterval(watch);
   const end: RunEnd = stopped ?? (proc.signalCode ? { kind: "signal", signal: proc.signalCode } : { kind: "exit", code });
+  if (end.kind === "exit" && end.code === 0) {
+    const search = finished(tail);
+    if (!search.done) return { end: { kind: "partial", queue: search.queue }, tail };
+  }
   return { end, tail };
 }
 
@@ -171,6 +197,7 @@ function describe(end: RunEnd, limits: Limits): string {
   if (end.kind === "timeout") return `ran past the ${limits.timeoutMs / 1000} s limit`;
   if (end.kind === "memory") return `went over the ${Math.round(limits.memoryBytes / 1024 ** 2)} MB memory limit`;
   if (end.kind === "signal") return `was killed by ${end.signal}`;
+  if (end.kind === "partial") return `stopped before it searched every state (exit 0, queue ${String(end.queue)})`;
   return `found ${EXIT[end.code] ?? "an unknown result"} (exit ${end.code})`;
 }
 
