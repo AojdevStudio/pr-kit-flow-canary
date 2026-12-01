@@ -2,3 +2,163 @@
 Model: specs/Store.tla
 Passes: specs/Store.cfg
 Fails: specs/StoreLostUpdate.cfg
+
+Model: specs/many/M0.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M1.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M2.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M3.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M4.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M5.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M6.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M7.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M8.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M9.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M10.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M11.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M12.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M13.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M14.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M15.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M16.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M17.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M18.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M19.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M20.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M21.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M22.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M23.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M24.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M25.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M26.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M27.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M28.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M29.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M30.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M31.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M32.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M33.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M34.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M35.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M36.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M37.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M38.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
+
+Model: specs/many/M39.tla
+Passes: specs/many/ok.cfg
+Fails: specs/many/bad.cfg
