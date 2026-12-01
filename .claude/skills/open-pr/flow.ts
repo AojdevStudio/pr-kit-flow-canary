@@ -1,6 +1,6 @@
 /**
- * Runs the TLA+ models a PR's Flow section names. check.ts calls it in the pr-kit workflow,
- * which runs on pull_request_target and never checks out or runs the PR's code.
+ * Runs the TLA+ models the repo's committed list names (FLOW_LIST in contract.ts). check.ts calls it in
+ * the pr-kit workflow, which runs on pull_request_target and never checks out or runs the PR's code.
  *
  * A TLA+ spec can be code: everystate runs IOUtils's IOExec for real. It binds native code by
  * module name, to any loaded module called IOUtils, CSV, or Json, wherever its text came from
@@ -10,8 +10,9 @@
  * trusting a parse. The check reads and vets every .tla file in the spec's folder at the head and writes
  * them all into the run's folder. everystate loads modules only from that folder and from what it has
  * built in, so it resolves each name itself, as it does on the author's machine, and every file it can
- * load was vetted. Each file and each model's
- * inputs together have a byte limit, enforced while the response streams. Then the pinned everystate
+ * load was vetted. Each file has a byte limit, enforced while the response streams, and each model's
+ * inputs and the whole run's reads have one too. A run fetches each path once and reuses it across
+ * models, so a folder of many models stays within the API allowance. Then the pinned everystate
  * binary, digest checked, runs each config with a time and memory bound:
  *   Passes  exit 0, and the search found at least one state and finished with none left on the queue
  *   Fails   exit 11, 12, or 13, a violation. A parse or config error is no mutation.
@@ -65,9 +66,11 @@ export interface Limits {
   fileBytes: number;
   /** The most one model's spec, modules, and configs may hold together. */
   inputBytes: number;
+  /** The most every file one check reads may hold together, since it keeps each one for reuse. */
+  runBytes: number;
 }
 /** Per run and per model. A model that needs more fails the check, so it never takes down a shared runner. */
-export const LIMITS: Limits = { timeoutMs: 120_000, memoryBytes: 2 * 1024 ** 3, fileBytes: 1024 ** 2, inputBytes: 4 * 1024 ** 2 };
+export const LIMITS: Limits = { timeoutMs: 120_000, memoryBytes: 2 * 1024 ** 3, fileBytes: 1024 ** 2, inputBytes: 4 * 1024 ** 2, runBytes: 64 * 1024 ** 2 };
 
 /** The PR head, read through the API. A reader may refuse past `maxBytes` before it holds all of it, and checkModel refuses any longer text. */
 export interface Head {
@@ -136,7 +139,7 @@ async function collect(spec: string, head: Head, take: (path: string) => Promise
     files.set(posix.basename(path), text);
   };
   const specText = await take(spec);
-  if (specText === undefined) throw new Refused(`${spec}, named by the Flow section, is missing at the PR head.`);
+  if (specText === undefined) throw new Refused(`${spec}, named by the model list, is missing at the PR head.`);
   vet(spec, specText);
   let listed: string[];
   try {
@@ -319,47 +322,73 @@ export async function installEverystate(root: string, url = EVERYSTATE.url): Pro
   mkdirSync(dir, { recursive: true });
   const tarball = join(dir, asset);
   writeFileSync(tarball, data);
-  const tar = Bun.spawnSync(["tar", "-xzf", tarball, "-C", dir], { stdout: "pipe", stderr: "pipe" });
+  // A runner that is root in a user namespace cannot chown to the tarball's uid 1001, so keep our own owner.
+  const tar = Bun.spawnSync(["tar", "--no-same-owner", "-xzf", tarball, "-C", dir], { stdout: "pipe", stderr: "pipe" });
   if (tar.exitCode !== 0) throw new Error(`unpacking ${asset} failed: ${tar.stderr.toString().trim()}`);
   const binary = join(dir, "everystate");
   chmodSync(binary, 0o755);
   return binary;
 }
 
-/** The PR head at one commit, read through the contents API. Stops reading past maxBytes. */
-export function readAtCommit(api: string, repo: string, sha: string, token: string): Head {
+/**
+ * The PR head at one commit, read through the contents API. Each path is fetched once, read up to the
+ * file limit, and kept for every later read, so models that share a folder cost one request per file.
+ * A read past its maxBytes is refused with TooLarge, and every kept file together stays under the run limit.
+ */
+export function readAtCommit(api: string, repo: string, sha: string, token: string, limits: Limits = LIMITS): Head {
   const get = (path: string) =>
     fetch(`${api}/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, {
       headers: { Accept: "application/vnd.github.raw+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
     });
   const failed = async (res: Response, path: string) => new Error(`GitHub answered ${res.status} for ${path || "the repo root"} at ${sha}: ${(await res.text()).split("\n")[0]}`);
+  let held = 0;
+  const keep = (text: string) => {
+    held += Buffer.byteLength(text);
+    if (held > limits.runBytes) throw new Refused(`the model files this check reads go over the ${limits.runBytes / 1024 ** 2} MB limit for one run. Nothing more ran.`);
+    return text;
+  };
+  // A 404 or a folder is no file. A folder answers with its JSON listing, not raw text.
+  const fetchFile = async (path: string): Promise<string | undefined> => {
+    const res = await get(path);
+    if (res.status === 404) return undefined;
+    if (!res.ok) throw await failed(res, path);
+    if (!res.headers.get("content-type")?.startsWith("application/vnd.github.raw")) {
+      await res.body?.cancel();
+      return undefined;
+    }
+    return keep(await readCapped(res, limits.fileBytes));
+  };
+  const fetchListing = async (dir: string): Promise<string[]> => {
+    const path = dir === "." ? "" : dir;
+    const res = await get(path);
+    if (!res.ok) throw await failed(res, path);
+    const listing: unknown = JSON.parse(await readCapped(res, limits.fileBytes));
+    if (!Array.isArray(listing)) throw new Error(`GitHub listed ${path || "the repo root"} at ${sha} as a file, not a folder.`);
+    // The contents API lists at most 1,000 entries, so a longer listing may leave out a module.
+    if (listing.length >= 1000) throw new TooLarge();
+    return listing.flatMap((entry: unknown) => {
+      const fields = typeof entry === "object" && entry !== null ? new Map(Object.entries(entry)) : new Map<string, unknown>();
+      const name = fields.get("name");
+      const at = fields.get("path");
+      return fields.get("type") === "file" && typeof name === "string" && name.endsWith(".tla") && typeof at === "string" ? [at] : [];
+    });
+  };
+  const files = new Map<string, Promise<string | undefined>>();
+  const listings = new Map<string, Promise<string[]>>();
+  const once = <T>(cache: Map<string, Promise<T>>, key: string, load: (key: string) => Promise<T>): Promise<T> => {
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const loaded = load(key);
+    cache.set(key, loaded);
+    return loaded;
+  };
   return {
-    // A 404 or a folder is no file. A folder answers with its JSON listing, not raw text.
     async read(path, maxBytes) {
-      const res = await get(path);
-      if (res.status === 404) return undefined;
-      if (!res.ok) throw await failed(res, path);
-      if (!res.headers.get("content-type")?.startsWith("application/vnd.github.raw")) {
-        await res.body?.cancel();
-        return undefined;
-      }
-      return readCapped(res, maxBytes);
+      const text = await once(files, path, fetchFile);
+      if (text !== undefined && Buffer.byteLength(text) > maxBytes) throw new TooLarge();
+      return text;
     },
-    async modules(dir, maxBytes) {
-      const path = dir === "." ? "" : dir;
-      const res = await get(path);
-      if (!res.ok) throw await failed(res, path);
-      const listing: unknown = JSON.parse(await readCapped(res, maxBytes));
-      if (!Array.isArray(listing)) throw new Error(`GitHub listed ${path || "the repo root"} at ${sha} as a file, not a folder.`);
-      // The contents API lists at most 1,000 entries, so a longer listing may leave out a module.
-      if (listing.length >= 1000) throw new TooLarge();
-      return listing.flatMap((entry: unknown) => {
-        const fields = typeof entry === "object" && entry !== null ? new Map(Object.entries(entry)) : new Map<string, unknown>();
-        const name = fields.get("name");
-        const at = fields.get("path");
-        return fields.get("type") === "file" && typeof name === "string" && name.endsWith(".tla") && typeof at === "string" ? [at] : [];
-      });
-    },
+    modules: (dir) => once(listings, dir, fetchListing),
   };
 }
 
