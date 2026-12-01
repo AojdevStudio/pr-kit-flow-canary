@@ -250,13 +250,16 @@ interface RestPull {
   draft: boolean;
   headSha: string;
   baseRepo: string;
+  /** The branch the PR merges into. */
+  baseRef: string;
   /** A fork or Dependabot PR, which the pr-kit job skips, as its `if:` says. A deleted fork has no head repo. */
   skippedByCi: boolean;
 }
 
 function parsePull(x: unknown): RestPull {
   const head = field(x, "head", isObj, "a PR");
-  const baseRepo = field(field(field(x, "base", isObj, "a PR"), "repo", isObj, "a PR base"), "full_name", isStr, "a PR base repo");
+  const base = field(x, "base", isObj, "a PR");
+  const baseRepo = field(field(base, "repo", isObj, "a PR base"), "full_name", isStr, "a PR base repo");
   const headRepo = optional(head, "repo", isObjOrNull);
   const author = isObj(x) ? optional(x, "user", isObjOrNull) : undefined;
   return {
@@ -266,6 +269,7 @@ function parsePull(x: unknown): RestPull {
     draft: field(x, "draft", isBool, "a PR"),
     headSha: field(head, "sha", isStr, "a PR head"),
     baseRepo,
+    baseRef: field(base, "ref", isStr, "a PR base"),
     skippedByCi: headRepo === null || (headRepo !== undefined && optional(headRepo, "full_name", isStr) !== baseRepo) || (author != null && optional(author, "login", isStr) === "dependabot[bot]"),
   };
 }
@@ -390,15 +394,32 @@ function checksFor(repo: string, pull: RestPull, firstRating: string, cwd: strin
 /** The workflow whose pull_request_target run checks the body and runs the listed Flow models. */
 const PR_KIT_WORKFLOW = ".github/workflows/pr-kit.yml";
 
-/** Whether the head commit carries the model list. Only GitHub's 404 means it does not. */
+/**
+ * Whether a commit carries the model list. GitHub answers 404 both for a missing file and for a commit it
+ * cannot read, so a 404 counts as no list only once the commit itself reads.
+ */
 function listsModels(repo: string, sha: string, cwd: string): boolean {
   try {
     ghJson(`repos/${repo}/contents/${FLOW_LIST}?ref=${sha}`, cwd);
     return true;
   } catch (e) {
-    if (e instanceof Refusal && e.message.includes("(HTTP 404)")) return false;
-    throw e;
+    if (!(e instanceof Refusal && e.message.includes("(HTTP 404)"))) throw e;
   }
+  ghJson(`repos/${repo}/git/commits/${sha}`, cwd);
+  return false;
+}
+
+/**
+ * Refuses a head behind its base branch when either side lists models. CI ran the models on the head alone,
+ * so a merge that also brings in newer base commits makes files, or a list, that no run checked.
+ */
+function checkUpToDate(repo: string, pull: RestPull, headLists: boolean, cwd: string): void {
+  const compare = ghJson(`repos/${repo}/compare/${encodeURIComponent(pull.baseRef)}...${pull.headSha}?per_page=1`, cwd);
+  const behind = field(compare, "behind_by", isNum, "a comparison");
+  if (behind === 0) return;
+  const baseTip = field(field(compare, "base_commit", isObj, "a comparison"), "sha", isStr, "a comparison base");
+  if (!headLists && !listsModels(repo, baseTip, cwd)) return;
+  throw new Refusal(`${repo}#${pull.number} is ${behind} commit(s) behind ${pull.baseRef}, and ${FLOW_LIST} exists, so no pr-kit run checked the models on the files this merge makes. Rebase onto ${pull.baseRef}, wait for its pr-kit run, then merge.`);
 }
 
 /**
@@ -503,7 +524,9 @@ function checkMerge(cmd: Extract<PrCommand, { kind: "merge" }>, cwd: string): vo
   if (named === undefined) {
     throw new Refusal(`pin the approved head ${sha} with --match-head-commit for gh pr merge, or the sha field for the REST merge endpoint. Otherwise a concurrent push can change the head that merges.`);
   }
-  if (listsModels(repo, sha, cwd)) checkFlowRun(repo, pull, cwd);
+  const headLists = listsModels(repo, sha, cwd);
+  if (headLists) checkFlowRun(repo, pull, cwd);
+  checkUpToDate(repo, pull, headLists, cwd);
   if (!(botExempt(pull.baseRepo) && cmd.pinned)) {
     const verdict = decideMerge({ repo: pull.baseRepo, pinned: cmd.pinned, sha, evidence: evidenceFor(repo, pull, rating, cwd) });
     if (!verdict.ok) throw new Refusal(`${repo}#${pull.number} cannot merge: ${verdict.reason} Follow the land-pr skill.`);

@@ -116,7 +116,8 @@ function parse(body: string): Parsed {
   const lines = body.split(/\r?\n/);
   const mask = fenced(lines);
   for (const [i, line] of lines.entries()) {
-    const heading = !mask[i] && line.match(/^##\s+(.+?)\s*#*\s*$/);
+    // CommonMark lets an ATX heading start after up to three spaces, and GitHub renders it as one.
+    const heading = !mask[i] && line.match(/^ {0,3}##\s+(.+?)\s*#*\s*$/);
     if (heading) {
       out.sections.push({ heading: heading[1], line, text: "" });
       continue;

@@ -331,9 +331,10 @@ export async function installEverystate(root: string, url = EVERYSTATE.url): Pro
 }
 
 /**
- * The PR head at one commit, read through the contents API. Each path is fetched once, read up to the
- * file limit, and kept for every later read, so models that share a folder cost one request per file.
- * A read past its maxBytes is refused with TooLarge, and every kept file together stays under the run limit.
+ * The PR head at one commit, read through the contents API. Each path is kept after its first good read, so
+ * models that share a folder cost one request per file. A fetch streams at most the caller's maxBytes, so a
+ * model's budget holds while the bytes arrive. A refused fetch is not kept, so a later model with room reads it
+ * again. Every file and folder listing kept counts toward the run limit.
  */
 export function readAtCommit(api: string, repo: string, sha: string, token: string, limits: Limits = LIMITS): Head {
   const get = (path: string) =>
@@ -348,7 +349,7 @@ export function readAtCommit(api: string, repo: string, sha: string, token: stri
     return text;
   };
   // A 404 or a folder is no file. A folder answers with its JSON listing, not raw text.
-  const fetchFile = async (path: string): Promise<string | undefined> => {
+  const fetchFile = async (path: string, maxBytes: number): Promise<string | undefined> => {
     const res = await get(path);
     if (res.status === 404) return undefined;
     if (!res.ok) throw await failed(res, path);
@@ -356,13 +357,13 @@ export function readAtCommit(api: string, repo: string, sha: string, token: stri
       await res.body?.cancel();
       return undefined;
     }
-    return keep(await readCapped(res, limits.fileBytes));
+    return keep(await readCapped(res, Math.min(maxBytes, limits.fileBytes)));
   };
-  const fetchListing = async (dir: string): Promise<string[]> => {
+  const fetchListing = async (dir: string, maxBytes: number): Promise<string[]> => {
     const path = dir === "." ? "" : dir;
     const res = await get(path);
     if (!res.ok) throw await failed(res, path);
-    const listing: unknown = JSON.parse(await readCapped(res, limits.fileBytes));
+    const listing: unknown = JSON.parse(keep(await readCapped(res, maxBytes)));
     if (!Array.isArray(listing)) throw new Error(`GitHub listed ${path || "the repo root"} at ${sha} as a file, not a folder.`);
     // The contents API lists at most 1,000 entries, so a longer listing may leave out a module.
     if (listing.length >= 1000) throw new TooLarge();
@@ -375,20 +376,22 @@ export function readAtCommit(api: string, repo: string, sha: string, token: stri
   };
   const files = new Map<string, Promise<string | undefined>>();
   const listings = new Map<string, Promise<string[]>>();
-  const once = <T>(cache: Map<string, Promise<T>>, key: string, load: (key: string) => Promise<T>): Promise<T> => {
+  /** The kept read of `key`, or a new one. A read that fails is dropped, so it is never served from the cache. */
+  const once = <T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
     const hit = cache.get(key);
     if (hit) return hit;
-    const loaded = load(key);
+    const loaded = load();
     cache.set(key, loaded);
+    loaded.catch(() => cache.delete(key));
     return loaded;
   };
   return {
     async read(path, maxBytes) {
-      const text = await once(files, path, fetchFile);
+      const text = await once(files, path, () => fetchFile(path, maxBytes));
       if (text !== undefined && Buffer.byteLength(text) > maxBytes) throw new TooLarge();
       return text;
     },
-    modules: (dir) => once(listings, dir, fetchListing),
+    modules: (dir, maxBytes) => once(listings, dir, () => fetchListing(dir, maxBytes)),
   };
 }
 

@@ -38,7 +38,7 @@ For a shell syntax check of a computed path, write `bash -n -- "$f"`. The gate r
    - **Flow.** The repo keeps every TLA+ model CI runs in one committed file, `.github/flow-models.txt`. Each entry is a `Model: <path>.tla` line, one `Passes: <path>.cfg` line (a config that must hold), and one or more `Fails: <path>.cfg` lines (mutation configs that must break, such as the bug the change fixes). Blank lines and `#` comment lines are skipped. When the change touches a flow whose steps can run in another order (async work, retries, restarts, two devices, two processes), add or update its entry in the same PR. Check both configs locally with everystate (`everystate -config <cfg> <spec>.tla`: exit 0 holds, 11, 12, or 13 is a real violation).
    - In the `pr-kit` check, CI reads the list and every listed model at the PR head through the API, never a checkout, and runs every listed model with the pinned everystate on every PR. The models come from the commit, so a body edit cannot change which models ran, and the merge's pinned head fixes them. A repo with no list file has no models, and the check says so.
    - A spec may extend only standard modules and the repo's own modules. IOUtils, CSV, and Json are refused. CI reads and vets every `.tla` file in the spec's folder, used or not, since everystate can load any of them, so keep a file that names a refused module out of that folder. One file may hold 1 MB, one model's files 4 MB, and everything one check reads 64 MB. A check fetches each file once and reuses it across models.
-   - The merge gate needs a green `pr-kit` run on the head when that head has the list file.
+   - The merge gate needs a green `pr-kit` run on the head when that head has the list file. When the head or the base branch has the list, the head must also hold the base branch's tip, so the models ran on the files that merge. Rebase first. For merges in GitHub, turn on "Require branches to be up to date" for the required `PR body contract` check.
 4. **Run the project's verify skills.** Run `bun <this skill's dir>/verify.ts --base origin/<base>` in the repo. It lists the `verify-*` skills this diff needs, in order: the skill of each app the diff touches, then the repo-level skills.
    - Read each listed `SKILL.md` in full and run it against this branch, in the listed order. The listed paths are relative to the repo root. Its evidence goes in Proof.
    - When one fails, stop. Do not open the PR. Report the skill, the failing step, and its output. A skill that cannot start counts as a failure, and so does a non-zero exit from `verify.ts`. Never read a `verify.ts` error as nothing to run.
@@ -113,7 +113,6 @@ One to four sentences. What is wrong, for whom, and where.
 The smallest visual of the change: a shape-matched diff, a call tree, a file tree, or pseudocode. One sentence above it when the visual needs a caption.
 
 ## Flow
-The entries of .github/flow-models.txt this PR adds or changes, copied as they stand in the list:
 Model: specs/Store.tla
 Passes: specs/Store.cfg
 Fails: specs/StoreLostUpdate.cfg

@@ -52,6 +52,8 @@ interface EventPr {
   read: Head;
   /** Whether the PR's diff adds, changes, deletes, or renames the model list. */
   touchesList(): Promise<boolean>;
+  /** Throws unless GitHub can read the head commit, so a 404 for the list means the list is absent. */
+  headReadable(): Promise<void>;
 }
 
 async function fromEvent(path: string): Promise<EventPr> {
@@ -82,12 +84,19 @@ async function fromEvent(path: string): Promise<EventPr> {
     read: readAtCommit(api, repo, head, token),
     async touchesList() {
       if (changed > MAX_FILES) throw new Error(`${repo}#${number} changes ${changed} files, and GitHub lists at most ${MAX_FILES}, so this check cannot tell whether it changes ${FLOW_LIST}. Split the PR.`);
+      const files: unknown[] = [];
       for (let page = 1; (page - 1) * 100 < changed; page++) {
-        const files = await get(`pulls/${number}/files?per_page=100&page=${page}`);
-        if (!Array.isArray(files)) throw new Error(`GitHub returned a file list for ${repo}#${number} that is not a list`);
-        if (files.some((f) => [fieldsOf(f)?.filename, fieldsOf(f)?.previous_filename].includes(FLOW_LIST))) return true;
+        const rows = await get(`pulls/${number}/files?per_page=100&page=${page}`);
+        if (!Array.isArray(rows)) throw new Error(`GitHub returned a file list for ${repo}#${number} that is not a list`);
+        files.push(...rows);
+        if (rows.length < 100) break;
       }
-      return false;
+      // A short list may leave out the model list, so only a whole one can clear a None Flow.
+      if (files.length !== changed) throw new Error(`GitHub listed ${files.length} of the ${changed} files ${repo}#${number} changes, so this check cannot tell whether it changes ${FLOW_LIST}. Rerun the check.`);
+      return files.some((f) => [fieldsOf(f)?.filename, fieldsOf(f)?.previous_filename].includes(FLOW_LIST));
+    },
+    async headReadable() {
+      await get(`git/commits/${head}`);
     },
   };
 }
@@ -134,6 +143,8 @@ try {
   fail(`Flow: ${FLOW_LIST} is over the ${LIMITS.fileBytes / 1024} KB limit for one file. Nothing ran.`);
   process.exit(1);
 }
+// GitHub answers 404 for a missing file and for a commit it cannot read, so the commit must read first.
+if (listText === undefined) await event.headReadable();
 const parsed = listText === undefined ? [] : parseFlowList(listText);
 if (typeof parsed === "string") {
   fail(`Flow: ${parsed}`);
