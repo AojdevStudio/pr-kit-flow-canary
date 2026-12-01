@@ -313,9 +313,13 @@ export async function installEverystate(root: string, url = EVERYSTATE.url): Pro
   const want = EVERYSTATE.sha256[platform];
   if (!want) throw new Error(`everystate ${EVERYSTATE.version} has no pinned build for ${platform}. Run pr-kit on a Linux or macOS runner, x64 or arm64.`);
   const asset = `everystate-${platform}.tar.gz`;
-  const res = await fetch(`${url}/v${EVERYSTATE.version}/${asset}`);
-  if (!res.ok) throw new Error(`downloading ${asset} answered ${res.status}.`);
-  const data = new Uint8Array(await res.arrayBuffer());
+  // GitHub's release host can fail one request (a 618 on 2026-12-01), so a failed download gets one retry.
+  const download = async (): Promise<Uint8Array> => {
+    const res = await fetch(`${url}/v${EVERYSTATE.version}/${asset}`);
+    if (!res.ok) throw new Error(`downloading ${asset} answered ${res.status}.`);
+    return new Uint8Array(await res.arrayBuffer());
+  };
+  const data = await download().catch(download);
   const got = new Bun.CryptoHasher("sha256").update(data).digest("hex");
   if (got !== want) throw new Error(`${asset} has sha256 ${got}, but the kit pins ${want}. Nothing ran.`);
   const dir = join(root, `everystate-${EVERYSTATE.version}`);
