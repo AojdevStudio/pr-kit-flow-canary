@@ -247,9 +247,9 @@ export const modelKey = ({ spec, passes, fails }: FlowModel): string => JSON.str
 
 /** The most FLOW_LIST may hold. CI reads it with this cap, and the gate refuses a longer one the same way. */
 export const FLOW_LIST_BYTES = 1024 ** 2;
-export const flowListTooLarge = (side: "head" | "merge base"): Violation => ({
+export const flowListTooLarge = (): Violation => ({
   rule: "flow",
-  message: `${FLOW_LIST} at the PR ${side} is over the ${FLOW_LIST_BYTES / 1024} KB limit for one file. Nothing ran.`,
+  message: `${FLOW_LIST} at the PR head is over the ${FLOW_LIST_BYTES / 1024} KB limit for one file. Nothing ran.`,
 });
 
 const entryText = (m: FlowModel) => `Model ${m.spec} with Passes ${m.passes} and Fails ${m.fails.join(", ")}`;
@@ -261,29 +261,37 @@ const entryText = (m: FlowModel) => `Model ${m.spec} with Passes ${m.passes} and
  *
  * - Each entry Flow names is in the list at the head or at the merge base, so a PR that removes entries can name them.
  * - Flow names every entry the PR adds or changes: each head entry the merge base lacks.
- * - Flow names every entry the PR removes: each merge-base entry whose spec no head entry has. An entry whose spec
- *   stays counts as changed, and naming its new form covers it.
+ * - Flow names every entry the PR removes: each merge-base entry the head lacks. A removed entry that pairs with an
+ *   added entry of the same spec, one to one, counts as changed, and naming its new form covers it.
  * - None passes only when the PR adds, changes, and removes no entry. Comments, blank lines, and order are not entries.
  *
- * A merge base whose list does not parse counts as empty, so the PR that fixes it names each head entry and passes.
+ * A merge base whose list does not parse, or is over the cap, counts as empty, so the PR that fixes it names each
+ * head entry and passes. Callers pass an over-cap merge-base list as undefined, which reads the same.
  */
 export function flowListViolations(flow: Flow, base: string | undefined, head: string | undefined): { listed: FlowModel[]; violations: Violation[] } {
   const v: Violation[] = [];
-  const read = (text: string | undefined, side: "head" | "merge base"): FlowModel[] | Violation => {
+  const read = (text: string | undefined): FlowModel[] | Violation => {
     if (text === undefined) return [];
-    if (new TextEncoder().encode(text).length > FLOW_LIST_BYTES) return flowListTooLarge(side);
+    if (new TextEncoder().encode(text).length > FLOW_LIST_BYTES) return flowListTooLarge();
     const parsed = parseFlowList(text);
     return typeof parsed === "string" ? { rule: "flow", message: parsed } : [...new Map(parsed.map((m) => [modelKey(m), m])).values()];
   };
-  const atHead = read(head, "head");
+  const atHead = read(head);
   if (!Array.isArray(atHead)) return { listed: [], violations: [atHead] };
-  const atBase = read(base, "merge base");
+  const atBase = read(base);
   const before = Array.isArray(atBase) ? atBase : [];
   const headKeys = new Set(atHead.map(modelKey));
   const baseKeys = new Set(before.map(modelKey));
-  const headSpecs = new Set(atHead.map((m) => m.spec));
   const added = atHead.filter((m) => !baseKeys.has(modelKey(m)));
-  const removed = before.filter((m) => !headSpecs.has(m.spec));
+  // Each added entry can stand for one removed entry of its spec, so a second entry of a spec cannot vanish unnamed.
+  const unpaired = added.map((m) => m.spec);
+  const removed = before.filter((m) => {
+    if (headKeys.has(modelKey(m))) return false;
+    const at = unpaired.indexOf(m.spec);
+    if (at < 0) return true;
+    unpaired.splice(at, 1);
+    return false;
+  });
   const named = new Set(flow.kind === "models" ? flow.models.map(modelKey) : []);
   if (flow.kind === "models") {
     for (const m of flow.models.filter((m) => !headKeys.has(modelKey(m)) && !baseKeys.has(modelKey(m)))) {

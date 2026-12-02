@@ -342,30 +342,32 @@ export async function installEverystate(root: string, url = EVERYSTATE.url): Pro
  * model's budget holds while the bytes arrive. A refused fetch is not kept, so a later model with room reads it
  * again. Every file and folder listing kept counts toward the run limit.
  */
-export function readAtCommit(api: string, repo: string, sha: string, token: string, limits: Limits = LIMITS): Head {
+/** The bytes one run has read so far. Readers at different commits share one, so the run limit covers all of them. */
+export type RunBudget = { held: number };
+
+export function readAtCommit(api: string, repo: string, sha: string, token: string, limits: Limits = LIMITS, budget: RunBudget = { held: 0 }): Head {
   const get = (path: string) =>
     fetch(`${api}/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, {
       headers: { Accept: "application/vnd.github.raw+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
     });
   const failed = async (res: Response, path: string) => new Error(`GitHub answered ${res.status} for ${path || "the repo root"} at ${sha}: ${(await res.text()).split("\n")[0]}`);
-  let held = 0;
   const spent = () => new RunLimit(`the model files this check reads go over the ${limits.runBytes / 1024 ** 2} MB limit for one run. Nothing more ran.`);
   /** Reads a body with no more than the run has left. Past that, the run stops, even when the caller's own cap is larger. */
   const take = async (res: Response, maxBytes: number): Promise<string> => {
-    const left = limits.runBytes - held;
+    const left = limits.runBytes - budget.held;
     try {
       const text = await readCapped(res, Math.min(maxBytes, left));
-      held += Buffer.byteLength(text);
+      budget.held += Buffer.byteLength(text);
       return text;
     } catch (e) {
       if (!(e instanceof TooLarge && left < maxBytes)) throw e;
-      held = limits.runBytes;
+      budget.held = limits.runBytes;
       throw spent();
     }
   };
   /** A request made once the budget is spent could only fail, so it is never sent. */
   const fetchLeft = (path: string) => {
-    if (held >= limits.runBytes) throw spent();
+    if (budget.held >= limits.runBytes) throw spent();
     return get(path);
   };
   // A 404 or a folder is no file. A folder answers with its JSON listing, not raw text.

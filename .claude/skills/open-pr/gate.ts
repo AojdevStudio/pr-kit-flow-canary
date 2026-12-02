@@ -445,11 +445,11 @@ function checksFor(repo: string, pull: RestPull, firstRating: string, cwd: strin
 const PR_KIT_WORKFLOW = ".github/workflows/pr-kit.yml";
 
 /**
- * The model list's text at a commit, or undefined when the commit has none, read as CI reads it: a folder at the
- * path is no list. GitHub answers 404 both for a missing file and for a commit it cannot read, so a 404 counts as
- * no list only once the commit itself reads. A list over the cap is refused with CI's message.
+ * The model list's contents entry at a commit, or undefined when the commit has none, read as CI reads it: a folder
+ * at the path is no list. GitHub answers 404 both for a missing file and for a commit it cannot read, so a 404 counts
+ * as no list only once the commit itself reads.
  */
-function listAt(repo: string, sha: string, side: "head" | "merge base", cwd: string): string | undefined {
+function listEntry(repo: string, sha: string, cwd: string): Json | undefined {
   let entry: unknown;
   try {
     entry = ghJson(`repos/${repo}/contents/${FLOW_LIST}?ref=${sha}`, cwd);
@@ -458,10 +458,23 @@ function listAt(repo: string, sha: string, side: "head" | "merge base", cwd: str
     ghJson(`repos/${repo}/git/commits/${sha}`, cwd);
     return undefined;
   }
-  if (!isObj(entry) || entry.type !== "file") return undefined;
-  if (field(entry, "size", isNum, "a file") > FLOW_LIST_BYTES) throw new Refusal(`the PR body's Flow cannot be checked. CI refuses it the same way:\n${formatViolations([flowListTooLarge(side)])}`);
-  if (field(entry, "encoding", isStr, "a file") !== "base64") throw new Refusal(`GitHub returned ${FLOW_LIST} at ${sha} without its text, so this gate cannot check the PR's Flow.`);
-  return Buffer.from(field(entry, "content", isStr, "a file"), "base64").toString("utf8");
+  return isObj(entry) && entry.type === "file" ? entry : undefined;
+}
+
+/**
+ * The model list's text at a commit, or undefined when it has none. A head list over the cap is refused with CI's
+ * message. A merge-base list over the cap counts as none, as CI counts it, so a PR can still shrink or delete it.
+ * GitHub leaves the base64 text out of a large file's entry, so then the text is read raw, as CI reads it.
+ */
+function listAt(repo: string, sha: string, side: "head" | "merge base", cwd: string): string | undefined {
+  const entry = listEntry(repo, sha, cwd);
+  if (entry === undefined) return undefined;
+  if (field(entry, "size", isNum, "a file") > FLOW_LIST_BYTES) {
+    if (side === "merge base") return undefined;
+    throw new Refusal(`the PR body's Flow cannot be checked. CI refuses it the same way:\n${formatViolations([flowListTooLarge()])}`);
+  }
+  if (field(entry, "encoding", isStr, "a file") === "base64") return Buffer.from(field(entry, "content", isStr, "a file"), "base64").toString("utf8");
+  return run(["gh", "api", "-H", "Accept: application/vnd.github.raw+json", `repos/${repo}/contents/${FLOW_LIST}?ref=${sha}`], cwd);
 }
 
 /** The PR's merge base, and how far its head is behind the base branch's tip. */
@@ -480,7 +493,7 @@ function compareBase(repo: string, pull: RestPull, cwd: string): { behind: numbe
  */
 function checkUpToDate(repo: string, pull: RestPull, headLists: boolean, { behind, baseTip }: { behind: number; baseTip: string }, cwd: string): void {
   if (behind === 0) return;
-  if (!headLists && listAt(repo, baseTip, "merge base", cwd) === undefined) return;
+  if (!headLists && listEntry(repo, baseTip, cwd) === undefined) return;
   throw new Refusal(`${repo}#${pull.number} is ${behind} commit(s) behind ${pull.baseRef}, and ${FLOW_LIST} exists, so no pr-kit run checked the models on the files this merge makes. Rebase onto ${pull.baseRef}, wait for its pr-kit run, then merge.`);
 }
 
@@ -591,20 +604,24 @@ function checkMerge(cmd: Extract<PrCommand, { kind: "merge" }>, cwd: string): vo
   const baseList = listAt(repo, base.mergeBase, "merge base", cwd);
   // The body's Flow must match the list by the rule CI runs, so the gate never clears a declaration CI refuses.
   // It is checked first, so a wrong Flow gets CI's own lines, not a refusal from a later step.
-  const declared = (flow: Flow) => {
-    const { violations } = flowListViolations(flow, baseList, headList);
+  const declared = (flow: Flow, atBase: string | undefined) => {
+    const { violations } = flowListViolations(flow, atBase, headList);
     if (violations.length > 0) throw new Refusal(`the PR body's Flow does not match ${FLOW_LIST}. CI refuses it the same way:\n${formatViolations(violations)}`);
   };
-  declared(first.flow);
+  declared(first.flow, baseList);
   if (headList !== undefined) checkFlowRun(repo, pull, cwd);
   checkUpToDate(repo, pull, headList !== undefined, base, cwd);
   if (!(botExempt(pull.baseRepo) && cmd.pinned)) {
     const verdict = decideMerge({ repo: pull.baseRepo, pinned: cmd.pinned, sha, evidence: evidenceFor(repo, pull, first.blastRadius, cwd) });
     if (!verdict.ok) throw new Refusal(`${repo}#${pull.number} cannot merge: ${verdict.reason} Follow the land-pr skill.`);
   }
-  // A body edit keeps the head, so read the PR once more. The body must still pass, and so must its Flow.
+  // A body edit keeps the head, so read the PR once more. The body must still pass, and so must its Flow. The base
+  // can move or be retargeted while the gate reads, so compare once more against the base as it stands now.
   const now = parsePull(ghJson(`repos/${repo}/pulls/${pull.number}`, cwd));
-  declared(contract({ title: now.title, body: now.body ?? "", draft: now.draft }).flow);
+  if (now.headSha !== sha) throw new Refusal(`the PR head moved from ${sha} to ${now.headSha} while the gate read it. Check the new head and pin it.`);
+  const last = compareBase(repo, now, cwd);
+  checkUpToDate(repo, now, headList !== undefined, last, cwd);
+  declared(contract({ title: now.title, body: now.body ?? "", draft: now.draft }).flow, last.mergeBase === base.mergeBase ? baseList : listAt(repo, last.mergeBase, "merge base", cwd));
 }
 
 function classifyIssue(cmd: Extract<PrCommand, { kind: "issue-edit" }>, cwd: string): "issue" | "pull-request" {

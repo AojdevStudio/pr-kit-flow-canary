@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       # A GitHub download can stall for minutes. Setup Bun gets a whole-minute bound and one
       # identical retry. A second failure fails the job. no-cache skips the Actions cache lookup,

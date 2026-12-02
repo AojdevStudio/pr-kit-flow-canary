@@ -30,7 +30,7 @@ import { parseArgs } from "node:util";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { checkPullRequest, FLOW_LIST, FLOW_LIST_BYTES, flowListTooLarge, flowListViolations, formatViolations, type PullRequest } from "./contract";
-import { checkModel, installEverystate, readAtCommit, RunLimit, TooLarge, type Head } from "./flow";
+import { checkModel, installEverystate, LIMITS, readAtCommit, RunLimit, TooLarge, type Head, type RunBudget } from "./flow";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -80,10 +80,12 @@ async function fromEvent(path: string): Promise<EventPr> {
   // The merge base is where the PR's diff starts. per_page=1 keeps the commit list short. The answer still names it.
   const mergeBase = fieldsOf(fieldsOf(await get(`compare/${baseSha}...${head}?per_page=1`))?.merge_base_commit)?.sha;
   if (typeof mergeBase !== "string") throw new Error(`GitHub compared ${baseSha}...${head} in ${repo} without a merge base commit`);
+  const budget: RunBudget = { held: 0 };
   return {
     pr: pullRequestOf(current),
-    read: readAtCommit(api, repo, head, token),
-    base: readAtCommit(api, repo, mergeBase, token),
+    // One run budget covers the head and the merge base, so the base's list counts toward the run limit.
+    read: readAtCommit(api, repo, head, token, LIMITS, budget),
+    base: readAtCommit(api, repo, mergeBase, token, LIMITS, budget),
     async headReadable() {
       await get(`git/commits/${head}`);
     },
@@ -124,13 +126,17 @@ if (!event) {
   process.exit(0);
 }
 
-/** The list's text at one commit. A list over the cap is refused with the message the merge gate gives. */
+/**
+ * The list's text at one commit. A head list over the cap is refused with the message the merge gate gives. A
+ * merge-base list over the cap counts as empty, as in flowListViolations, so a PR can still shrink or delete it.
+ */
 async function listAt(at: Head, side: "head" | "merge base"): Promise<string | undefined> {
   try {
     return await at.read(FLOW_LIST, FLOW_LIST_BYTES);
   } catch (e) {
     if (!(e instanceof TooLarge)) throw e;
-    fail(`Flow: 1 violation(s).\n${formatViolations([flowListTooLarge(side)])}`);
+    if (side === "merge base") return undefined;
+    fail(`Flow: 1 violation(s).\n${formatViolations([flowListTooLarge()])}`);
     process.exit(1);
   }
 }
