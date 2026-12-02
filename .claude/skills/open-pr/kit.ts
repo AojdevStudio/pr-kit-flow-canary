@@ -80,7 +80,7 @@ const ruleBlock = (directory: string) => `${BLOCK_START}
 ## Pull requests
 
 - Open every PR with \`${directory}/open-pr/SKILL.md\` and land it with \`${directory}/land-pr/SKILL.md\`. Read the full skill before use.
-- The PR body has six fixed sections: Problem, Change, Flow, Proof, Review, Merge danger. CI runs every TLA+ model in \`.github/flow-models.txt\` at the head. Flow names the entries the PR adds or changes, or says \`None: <reason>\`. Merge danger names the door and the blast radius.
+- The PR body has six fixed sections: Problem, Change, Flow, Proof, Review, Merge danger. CI runs every TLA+ model in \`.github/flow-models.txt\` at the head. Flow names the entries the PR adds, changes, or removes, or says \`None: <reason>\`. Merge danger names the door and the blast radius.
 - The open-pr gate and the \`pr-kit\` CI check refuse a body that breaks the contract. Fix the body. Never route around either.
 ${BLOCK_END}`;
 

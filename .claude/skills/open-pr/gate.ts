@@ -6,7 +6,8 @@
  * - merge: the PR body must pass, and the review bot must have passed the exact head
  *   (land-pr/merge.ts). A repo with the pass signal off on purpose needs a clean merge state,
  *   every check on the head green, and a blast radius of medium or lower instead. When the
- *   head commit lists Flow models, a green pr-kit run on that head must have run them.
+ *   head commit lists Flow models, a green pr-kit run on that head must have run them. The live
+ *   body's Flow must match the list at the merge base and head by the rule CI runs (flowListViolations).
  *
  * - graphql: a PR create, update, or merge through `gh api graphql` is refused, and so
  *   is any GraphQL call whose query this gate cannot read.
@@ -26,7 +27,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { checkPullRequest, FLOW_LIST, FLOW_STEP, formatViolations, titleViolation, type PullRequest } from "./contract";
+import { checkPullRequest, FLOW_LIST, FLOW_LIST_BYTES, FLOW_STEP, flowListTooLarge, flowListViolations, formatViolations, titleViolation, type Flow, type PullRequest } from "./contract";
 import { atSource, findPrCommands, graphqlRisk, type BodySource, type FieldValue, type HeadMatch, type PrCommand } from "./command";
 import { agentRisk, botExempt, CODERABBIT_CHECK, decideMerge, PASS_SIGNAL, PR_CHECK, pullfrogOff, reviewBotOf, type CheckRun, type Evidence, type Review, type Status, type Thread } from "../land-pr/merge";
 
@@ -220,11 +221,11 @@ function optional<T>(obj: Json, key: string, guard: (v: unknown) => v is T): T |
   return obj[key];
 }
 
-/** Refuses a PR that breaks the contract, and returns its blast radius. */
-function contract(pr: PullRequest): string {
+/** Refuses a PR that breaks the contract, and returns its blast radius and Flow. */
+function contract(pr: PullRequest): { blastRadius: string; flow: Flow } {
   const verdict = checkPullRequest(pr);
   if (!verdict.ok) throw new Refusal(`the PR body breaks the contract:\n${formatViolations(verdict.violations)}`);
-  return verdict.blastRadius;
+  return verdict;
 }
 
 function checkFields(write: "create" | "edit", fields: PrFields, fill?: Extract<PrCommand, { kind: "create" }>["fill"]): void {
@@ -373,52 +374,113 @@ function evidenceFor(repo: string, pull: RestPull, rating: string, cwd: string):
   return { bot: "pullfrog", runs: latestRuns(repo, pull.headSha, PASS_SIGNAL, cwd) };
 }
 
-/** Every latest check-run and commit status on the head, and the merge state, for a repo with the pass signal off. */
+/** The app that publishes GitHub Actions jobs as check-runs, and the job link it sets, which names the workflow run. */
+const ACTIONS_APP = "github-actions";
+const ACTIONS_JOB_URL = /\/actions\/runs\/(\d+)\/job\//;
+/** The events whose workflow runs GitHub ties to a PR, so a later run of the same job for that PR replaces an earlier one. */
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+
+/** The newest runs of each Actions job for this PR, every other check-run, and every commit status on the head, and the merge state, for a repo with the pass signal off. */
 function checksFor(repo: string, pull: RestPull, firstRating: string, cwd: string): Evidence {
   const fresh = ghJson(`repos/${repo}/pulls/${pull.number}`, cwd);
   const now = parsePull(fresh);
   if (now.headSha !== pull.headSha) throw new Refusal(`the PR head moved from ${pull.headSha} to ${now.headSha} while the gate read it. Check the new head and pin it.`);
   // The body can change between the two reads, so a rating above medium in either one counts.
-  const ratings = [firstRating, contract({ title: now.title, body: now.body ?? "", draft: now.draft })];
+  const ratings = [firstRating, contract({ title: now.title, body: now.body ?? "", draft: now.draft }).blastRadius];
   const rating = ratings.find((r) => !agentRisk(r)) ?? ratings[1];
   const runs = ghJson(`repos/${repo}/commits/${pull.headSha}/check-runs?filter=latest&per_page=100`, cwd);
-  const runList = field(runs, "check_runs", isArr, "a check-run list").map(parseRun);
+  const runList = field(runs, "check_runs", isArr, "a check-run list").map((x) => ({
+    run: parseRun(x),
+    started: field(x, "started_at", isStrOrNull, "a check-run"),
+    workflowRun: field(x, "details_url", isStrOrNull, "a check-run")?.match(ACTIONS_JOB_URL)?.[1],
+  }));
   const combined = ghJson(`repos/${repo}/commits/${pull.headSha}/status?per_page=100`, cwd);
   const statuses = field(combined, "statuses", isArr, "a combined status").map((s): Status => ({ context: field(s, "context", isStr, "a commit status"), state: field(s, "state", isStr, "a commit status"), description: field(s, "description", isStrOrNull, "a commit status") }));
   for (const [what, total, read] of [["check-runs", field(runs, "total_count", isNum, "a check-run list"), runList.length], ["commit statuses", field(combined, "total_count", isNum, "a combined status"), statuses.length]] as const) {
     if (total !== read) throw new Refusal(`GitHub listed ${read} of the head's ${total} ${what}, so this gate cannot prove every check is green.`);
   }
-  return { bot: "none", mergeState: field(fresh, "mergeable_state", isStr, "a PR"), runs: runList, statuses, blastRadius: rating };
+  // `filter=latest` still lists one run per workflow run, so a job that failed on one run of a workflow and passed on
+  // a later run of it for the same PR shows twice (#204). Runs of one job for this PR are GitHub Actions runs with the
+  // same check name, workflow file, and PR event, whose workflow run GitHub ties to this PR alone and its base. Only
+  // the ones that started last count. Ids do not order runs: a partial rerun copies a passed job with a new id and its
+  // old start time. Every other run counts, and every run of a job counts when a start time is missing or the newest
+  // run skipped the job. So nothing hides a failure that a later run of the same job for this PR did not replace.
+  const repeated = new Set(runList.filter((r, i) => runList.findIndex((o) => o.run.name === r.run.name) !== i).map((r) => r.run.name));
+  // The job a workflow run belongs to, or null when GitHub does not tie it to this PR alone and its base.
+  const jobs = new Map<string, string | null>();
+  const jobOf = (workflowRun: string): string | null => {
+    if (!jobs.has(workflowRun)) {
+      const x = ghJson(`repos/${repo}/actions/runs/${workflowRun}`, cwd);
+      const event = field(x, "event", isStr, "a workflow run");
+      const prs = field(x, "pull_requests", isArr, "a workflow run");
+      const ours = PR_EVENTS.has(event) && prs.length === 1
+        && field(prs[0], "number", isNum, "a workflow run's PR") === pull.number
+        && field(field(prs[0], "base", isObj, "a workflow run's PR"), "ref", isStr, "a workflow run's PR base") === pull.baseRef;
+      jobs.set(workflowRun, ours ? `${field(x, "path", isStr, "a workflow run")}\n${event}` : null);
+    }
+    return jobs.get(workflowRun) ?? null;
+  };
+  const runsByJob = new Map<string, typeof runList>();
+  const kept: CheckRun[] = [];
+  for (const r of runList) {
+    const job = repeated.has(r.run.name) && r.run.app === ACTIONS_APP && r.workflowRun !== undefined ? jobOf(r.workflowRun) : null;
+    if (job === null) {
+      kept.push(r.run);
+      continue;
+    }
+    const key = `${job}\n${r.run.name}`;
+    runsByJob.set(key, [...(runsByJob.get(key) ?? []), r]);
+  }
+  for (const runsOfJob of runsByJob.values()) {
+    const starts = runsOfJob.map((r) => (r.started === null ? Number.NaN : Date.parse(r.started)));
+    const last = Math.max(...starts);
+    const newest = runsOfJob.filter((_, i) => starts[i] === last);
+    const replaced = !Number.isNaN(last) && newest.every((r) => r.run.conclusion !== "skipped");
+    kept.push(...(replaced ? newest : runsOfJob).map((r) => r.run));
+  }
+  return { bot: "none", mergeState: field(fresh, "mergeable_state", isStr, "a PR"), runs: kept, statuses, blastRadius: rating };
 }
 
 /** The workflow whose pull_request_target run checks the body and runs the listed Flow models. */
 const PR_KIT_WORKFLOW = ".github/workflows/pr-kit.yml";
 
 /**
- * Whether a commit carries the model list. GitHub answers 404 both for a missing file and for a commit it
- * cannot read, so a 404 counts as no list only once the commit itself reads.
+ * The model list's text at a commit, or undefined when the commit has none, read as CI reads it: a folder at the
+ * path is no list. GitHub answers 404 both for a missing file and for a commit it cannot read, so a 404 counts as
+ * no list only once the commit itself reads. A list over the cap is refused with CI's message.
  */
-function listsModels(repo: string, sha: string, cwd: string): boolean {
+function listAt(repo: string, sha: string, side: "head" | "merge base", cwd: string): string | undefined {
+  let entry: unknown;
   try {
-    ghJson(`repos/${repo}/contents/${FLOW_LIST}?ref=${sha}`, cwd);
-    return true;
+    entry = ghJson(`repos/${repo}/contents/${FLOW_LIST}?ref=${sha}`, cwd);
   } catch (e) {
     if (!(e instanceof Refusal && e.message.includes("(HTTP 404)"))) throw e;
+    ghJson(`repos/${repo}/git/commits/${sha}`, cwd);
+    return undefined;
   }
-  ghJson(`repos/${repo}/git/commits/${sha}`, cwd);
-  return false;
+  if (!isObj(entry) || entry.type !== "file") return undefined;
+  if (field(entry, "size", isNum, "a file") > FLOW_LIST_BYTES) throw new Refusal(`the PR body's Flow cannot be checked. CI refuses it the same way:\n${formatViolations([flowListTooLarge(side)])}`);
+  if (field(entry, "encoding", isStr, "a file") !== "base64") throw new Refusal(`GitHub returned ${FLOW_LIST} at ${sha} without its text, so this gate cannot check the PR's Flow.`);
+  return Buffer.from(field(entry, "content", isStr, "a file"), "base64").toString("utf8");
+}
+
+/** The PR's merge base, and how far its head is behind the base branch's tip. */
+function compareBase(repo: string, pull: RestPull, cwd: string): { behind: number; baseTip: string; mergeBase: string } {
+  const compare = ghJson(`repos/${repo}/compare/${encodeURIComponent(pull.baseRef)}...${pull.headSha}?per_page=1`, cwd);
+  return {
+    behind: field(compare, "behind_by", isNum, "a comparison"),
+    baseTip: field(field(compare, "base_commit", isObj, "a comparison"), "sha", isStr, "a comparison base"),
+    mergeBase: field(field(compare, "merge_base_commit", isObj, "a comparison"), "sha", isStr, "a comparison merge base"),
+  };
 }
 
 /**
  * Refuses a head behind its base branch when either side lists models. CI ran the models on the head alone,
  * so a merge that also brings in newer base commits makes files, or a list, that no run checked.
  */
-function checkUpToDate(repo: string, pull: RestPull, headLists: boolean, cwd: string): void {
-  const compare = ghJson(`repos/${repo}/compare/${encodeURIComponent(pull.baseRef)}...${pull.headSha}?per_page=1`, cwd);
-  const behind = field(compare, "behind_by", isNum, "a comparison");
+function checkUpToDate(repo: string, pull: RestPull, headLists: boolean, { behind, baseTip }: { behind: number; baseTip: string }, cwd: string): void {
   if (behind === 0) return;
-  const baseTip = field(field(compare, "base_commit", isObj, "a comparison"), "sha", isStr, "a comparison base");
-  if (!headLists && !listsModels(repo, baseTip, cwd)) return;
+  if (!headLists && listAt(repo, baseTip, "merge base", cwd) === undefined) return;
   throw new Refusal(`${repo}#${pull.number} is ${behind} commit(s) behind ${pull.baseRef}, and ${FLOW_LIST} exists, so no pr-kit run checked the models on the files this merge makes. Rebase onto ${pull.baseRef}, wait for its pr-kit run, then merge.`);
 }
 
@@ -514,7 +576,7 @@ function refuseUnnamed(cmd: Extract<PrCommand, { kind: "merge" }>): void {
 
 function checkMerge(cmd: Extract<PrCommand, { kind: "merge" }>, cwd: string): void {
   const { repo, pull } = resolvePull(cmd, cwd);
-  const rating = contract({ title: pull.title, body: pull.body ?? "", draft: pull.draft });
+  const first = contract({ title: pull.title, body: pull.body ?? "", draft: pull.draft });
   const sha = pull.headSha;
   const named = cmd.match && namedHead(cmd.match, cmd, cwd);
   if (named !== undefined && named.toLowerCase() !== sha.toLowerCase()) {
@@ -524,16 +586,25 @@ function checkMerge(cmd: Extract<PrCommand, { kind: "merge" }>, cwd: string): vo
   if (named === undefined) {
     throw new Refusal(`pin the approved head ${sha} with --match-head-commit for gh pr merge, or the sha field for the REST merge endpoint. Otherwise a concurrent push can change the head that merges.`);
   }
-  const headLists = listsModels(repo, sha, cwd);
-  if (headLists) checkFlowRun(repo, pull, cwd);
-  checkUpToDate(repo, pull, headLists, cwd);
+  const headList = listAt(repo, sha, "head", cwd);
+  const base = compareBase(repo, pull, cwd);
+  const baseList = listAt(repo, base.mergeBase, "merge base", cwd);
+  // The body's Flow must match the list by the rule CI runs, so the gate never clears a declaration CI refuses.
+  // It is checked first, so a wrong Flow gets CI's own lines, not a refusal from a later step.
+  const declared = (flow: Flow) => {
+    const { violations } = flowListViolations(flow, baseList, headList);
+    if (violations.length > 0) throw new Refusal(`the PR body's Flow does not match ${FLOW_LIST}. CI refuses it the same way:\n${formatViolations(violations)}`);
+  };
+  declared(first.flow);
+  if (headList !== undefined) checkFlowRun(repo, pull, cwd);
+  checkUpToDate(repo, pull, headList !== undefined, base, cwd);
   if (!(botExempt(pull.baseRepo) && cmd.pinned)) {
-    const verdict = decideMerge({ repo: pull.baseRepo, pinned: cmd.pinned, sha, evidence: evidenceFor(repo, pull, rating, cwd) });
+    const verdict = decideMerge({ repo: pull.baseRepo, pinned: cmd.pinned, sha, evidence: evidenceFor(repo, pull, first.blastRadius, cwd) });
     if (!verdict.ok) throw new Refusal(`${repo}#${pull.number} cannot merge: ${verdict.reason} Follow the land-pr skill.`);
   }
-  // A body edit keeps the head, so read the PR once more. The body must still pass.
+  // A body edit keeps the head, so read the PR once more. The body must still pass, and so must its Flow.
   const now = parsePull(ghJson(`repos/${repo}/pulls/${pull.number}`, cwd));
-  contract({ title: now.title, body: now.body ?? "", draft: now.draft });
+  declared(contract({ title: now.title, body: now.body ?? "", draft: now.draft }).flow);
 }
 
 function classifyIssue(cmd: Extract<PrCommand, { kind: "issue-edit" }>, cwd: string): "issue" | "pull-request" {

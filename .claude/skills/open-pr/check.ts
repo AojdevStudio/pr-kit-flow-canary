@@ -14,8 +14,9 @@
  * whatever the body says, so a body edit cannot change which models ran on a commit. Each spec and the
  * .tla files in its folder are read from the API at the head, never a checkout, and checked with the
  * pinned everystate (flow.ts). That needs contents: read. A repo with no list has no models to run. The
- * body's Flow section is intent: every entry it names must be in the list, and a PR whose diff touches
- * the list must name one. A body file is checked for shape only.
+ * body's Flow section is intent. It is checked against the list at the PR's merge base and at its head
+ * (flowListViolations in contract.ts), the same rule the merge gate runs, and never against the PR's file
+ * list, which GitHub cuts off at 3,000 files. A body file is checked for shape only.
  *
  * With --event, the PR's title, body, and model output all print with workflow commands suspended under a
  * random token, so no PR text can add an annotation, mask a value, or end a group. All output goes to
@@ -28,8 +29,8 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { checkPullRequest, FLOW_LIST, flowListViolations, formatViolations, modelKey, parseFlowList, type FlowModel, type PullRequest } from "./contract";
-import { checkModel, installEverystate, LIMITS, readAtCommit, TooLarge, type Head } from "./flow";
+import { checkPullRequest, FLOW_LIST, FLOW_LIST_BYTES, flowListTooLarge, flowListViolations, formatViolations, type PullRequest } from "./contract";
+import { checkModel, installEverystate, readAtCommit, RunLimit, TooLarge, type Head } from "./flow";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -44,14 +45,11 @@ function pullRequestOf(fields: Fields): PullRequest {
   return { title: typeof title === "string" ? title : "", body: typeof body === "string" ? body : "", draft: draft === true };
 }
 
-/** The PR's file list stops at 3,000 entries, so a longer diff cannot prove it leaves the list alone. */
-const MAX_FILES = 3000;
-
 interface EventPr {
   pr: PullRequest;
   read: Head;
-  /** Whether the PR's diff adds, changes, deletes, or renames the model list. */
-  touchesList(): Promise<boolean>;
+  /** The commit the PR's diff starts from, read at the PR's current base. */
+  base: Head;
   /** Throws unless GitHub can read the head commit, so a 404 for the list means the list is absent. */
   headReadable(): Promise<void>;
 }
@@ -77,24 +75,15 @@ async function fromEvent(path: string): Promise<EventPr> {
   if (!current) throw new Error(`GitHub returned no pull request for ${repo}#${number}`);
   const currentHead = fieldsOf(current.head)?.sha;
   if (currentHead !== head) throw new Error(`${repo}#${number} moved from ${head} to ${String(currentHead)}. The run for the new head decides.`);
-  const changed = current.changed_files;
-  if (typeof changed !== "number") throw new Error(`GitHub returned ${repo}#${number} without its changed_files count`);
+  const baseSha = fieldsOf(current.base)?.sha;
+  if (typeof baseSha !== "string") throw new Error(`GitHub returned ${repo}#${number} without its base commit`);
+  // The merge base is where the PR's diff starts. per_page=1 keeps the commit list short. The answer still names it.
+  const mergeBase = fieldsOf(fieldsOf(await get(`compare/${baseSha}...${head}?per_page=1`))?.merge_base_commit)?.sha;
+  if (typeof mergeBase !== "string") throw new Error(`GitHub compared ${baseSha}...${head} in ${repo} without a merge base commit`);
   return {
     pr: pullRequestOf(current),
     read: readAtCommit(api, repo, head, token),
-    async touchesList() {
-      if (changed > MAX_FILES) throw new Error(`${repo}#${number} changes ${changed} files, and GitHub lists at most ${MAX_FILES}, so this check cannot tell whether it changes ${FLOW_LIST}. Split the PR.`);
-      const files: unknown[] = [];
-      for (let page = 1; (page - 1) * 100 < changed; page++) {
-        const rows = await get(`pulls/${number}/files?per_page=100&page=${page}`);
-        if (!Array.isArray(rows)) throw new Error(`GitHub returned a file list for ${repo}#${number} that is not a list`);
-        files.push(...rows);
-        if (rows.length < 100) break;
-      }
-      // A short list may leave out the model list, so only a whole one can clear a None Flow.
-      if (files.length !== changed) throw new Error(`GitHub listed ${files.length} of the ${changed} files ${repo}#${number} changes, so this check cannot tell whether it changes ${FLOW_LIST}. Rerun the check.`);
-      return files.some((f) => [fieldsOf(f)?.filename, fieldsOf(f)?.previous_filename].includes(FLOW_LIST));
-    },
+    base: readAtCommit(api, repo, mergeBase, token),
     async headReadable() {
       await get(`git/commits/${head}`);
     },
@@ -135,29 +124,25 @@ if (!event) {
   process.exit(0);
 }
 
-let listText: string | undefined;
-try {
-  listText = await event.read.read(FLOW_LIST, LIMITS.fileBytes);
-} catch (e) {
-  if (!(e instanceof TooLarge)) throw e;
-  fail(`Flow: ${FLOW_LIST} is over the ${LIMITS.fileBytes / 1024} KB limit for one file. Nothing ran.`);
-  process.exit(1);
+/** The list's text at one commit. A list over the cap is refused with the message the merge gate gives. */
+async function listAt(at: Head, side: "head" | "merge base"): Promise<string | undefined> {
+  try {
+    return await at.read(FLOW_LIST, FLOW_LIST_BYTES);
+  } catch (e) {
+    if (!(e instanceof TooLarge)) throw e;
+    fail(`Flow: 1 violation(s).\n${formatViolations([flowListTooLarge(side)])}`);
+    process.exit(1);
+  }
 }
+const listText = await listAt(event.read, "head");
 // GitHub answers 404 for a missing file and for a commit it cannot read, so the commit must read first.
 if (listText === undefined) await event.headReadable();
-const parsed = listText === undefined ? [] : parseFlowList(listText);
-if (typeof parsed === "string") {
-  fail(`Flow: ${parsed}`);
+const { listed, violations } = flowListViolations(flow, await listAt(event.base, "merge base"), listText);
+if (violations.length > 0) {
+  fail(`Flow: ${violations.length} violation(s).\n${formatViolations(violations)}`);
   process.exit(1);
 }
-const listed: FlowModel[] = [...new Map(parsed.map((m) => [modelKey(m), m])).values()];
-// Only a None Flow can break the rule about a changed list, so only it reads the PR's file list.
-const mismatch = flowListViolations(flow, listed, flow.kind === "none" && (await event.touchesList()));
-if (mismatch.length > 0) {
-  fail(`Flow: ${mismatch.length} violation(s).\n${formatViolations(mismatch)}`);
-  process.exit(1);
-}
-console.log(flow.kind === "none" ? `Flow: none. ${flow.reason}` : `Flow: the ${flow.models.length} entry(s) named are in ${FLOW_LIST}.`);
+console.log(flow.kind === "none" ? `Flow: none. ${flow.reason}` : `Flow: the ${flow.models.length} entry(s) named match ${FLOW_LIST}.`);
 if (listed.length === 0) {
   console.log(`Flow: no models are listed${listText === undefined ? `, since the head has no ${FLOW_LIST}` : ` in ${FLOW_LIST}`}. Nothing to run.`);
   process.exit(0);
@@ -166,7 +151,12 @@ if (listed.length === 0) {
 const binary = await installEverystate(process.env.RUNNER_TEMP ?? tmpdir());
 let failed = 0;
 for (const model of listed) {
-  const v = await checkModel(model, event.read, binary);
+  // Once the run's read budget is spent, no later model can read its files, so the run stops here.
+  const v = await checkModel(model, event.read, binary).catch((e: unknown) => {
+    if (!(e instanceof RunLimit)) throw e;
+    fail(`Flow: ${e.message}`);
+    return process.exit(1);
+  });
   if (v.ok) console.log(v.line);
   else {
     failed++;

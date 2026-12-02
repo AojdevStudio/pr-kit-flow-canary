@@ -15,8 +15,13 @@ permissions:
   contents: read
   statuses: write
 
+# One lane per PR and head, so a delayed event for an older head never cancels the run for a newer
+# one. On one head an older edit's run can still cancel the newer edit's run, so score.ts reads the
+# live PR and scores its current title and body. A run whose head moved posts nothing, since the
+# new head's own run scores it. The kit source models this race in specs/ScorerRace.tla.
+# The head SHA here only names the lane. This job never checks out or runs the PR's code.
 concurrency:
-  group: merge-danger-${{ github.event.pull_request.number }}
+  group: merge-danger-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -30,14 +35,31 @@ jobs:
     # The homelab Linux runners, never the Mac minis. This job does not take the pr-kit label,
     # which can name any self-hosted runner.
     runs-on: [self-hosted, Linux, __SCORER_LABEL__]
-    timeout-minutes: 5
+    # Two Setup Bun tries (2 min), score.ts's Jev windows (3 min), and checkout and GitHub calls (2 min).
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+      # A GitHub download can stall for minutes. Setup Bun gets a whole-minute bound and one
+      # identical retry. A second failure fails the job. no-cache skips the Actions cache lookup,
+      # which can hang past the bound.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        id: setup-bun
+        timeout-minutes: 1
+        continue-on-error: true
         with:
+          no-cache: true
+          bun-version: 1.4.4
+        env:
+          HOME: ${{ runner.temp }}/setup-bun
+      - name: Retry Setup Bun
+        if: steps.setup-bun.outcome == 'failure'
+        timeout-minutes: 1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
           bun-version: 1.4.4
         env:
           HOME: ${{ runner.temp }}/setup-bun

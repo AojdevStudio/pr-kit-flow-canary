@@ -135,7 +135,7 @@ export type Evidence =
   | { bot: "pullfrog"; runs: CheckRun[] }
   /** `runs` are the latest CODERABBIT_CHECK runs on the head. `comments` are every top-level PR comment body. `paths` holds every path the PR adds, changes, removes, or renames from. */
   | { bot: "coderabbit"; runs: CheckRun[]; comments: string[]; reviews: Review[]; threads: Thread[]; paths: string[] }
-  /** For a PULLFROG_OFF repo: GitHub's `mergeable_state`, every latest check-run and commit status on the head, and the PR body's blast radius. */
+  /** For a PULLFROG_OFF repo: GitHub's `mergeable_state`, its check-runs (only the newest of each GitHub Actions job for this PR) and commit statuses on the head, and the PR body's blast radius. */
   | { bot: "none"; mergeState: string; runs: CheckRun[]; statuses: Status[]; blastRadius: string };
 
 export interface Status {

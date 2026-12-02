@@ -11,7 +11,7 @@
  * them all into the run's folder. everystate loads modules only from that folder and from what it has
  * built in, so it resolves each name itself, as it does on the author's machine, and every file it can
  * load was vetted. Each file has a byte limit, enforced while the response streams, and each model's
- * inputs and the whole run's reads have one too. A run fetches each path once and reuses it across
+ * inputs and the whole run's reads have one too. A run that spends its read budget stops before its next fetch. It fetches each path once and reuses it across
  * models, so a folder of many models stays within the API allowance. Then the pinned everystate
  * binary, digest checked, runs each config with a time and memory bound:
  *   Passes  exit 0, and the search found at least one state and finished with none left on the queue
@@ -102,6 +102,8 @@ const RESULT_CHARS = 1024 ** 2;
 class Refused extends Error {}
 /** A reader's refusal of a file over the bytes it was asked to hold. */
 export class TooLarge extends Error {}
+/** The whole run's read budget is spent. checkModel lets it through, so the run stops instead of fetching for later models. */
+export class RunLimit extends Error {}
 
 /** One model's reads from the PR head, each refused past the file limit or the model's remaining budget. */
 function budgeted(read: Head["read"], limits: Limits): (path: string) => Promise<string | undefined> {
@@ -347,27 +349,41 @@ export function readAtCommit(api: string, repo: string, sha: string, token: stri
     });
   const failed = async (res: Response, path: string) => new Error(`GitHub answered ${res.status} for ${path || "the repo root"} at ${sha}: ${(await res.text()).split("\n")[0]}`);
   let held = 0;
-  const keep = (text: string) => {
-    held += Buffer.byteLength(text);
-    if (held > limits.runBytes) throw new Refused(`the model files this check reads go over the ${limits.runBytes / 1024 ** 2} MB limit for one run. Nothing more ran.`);
-    return text;
+  const spent = () => new RunLimit(`the model files this check reads go over the ${limits.runBytes / 1024 ** 2} MB limit for one run. Nothing more ran.`);
+  /** Reads a body with no more than the run has left. Past that, the run stops, even when the caller's own cap is larger. */
+  const take = async (res: Response, maxBytes: number): Promise<string> => {
+    const left = limits.runBytes - held;
+    try {
+      const text = await readCapped(res, Math.min(maxBytes, left));
+      held += Buffer.byteLength(text);
+      return text;
+    } catch (e) {
+      if (!(e instanceof TooLarge && left < maxBytes)) throw e;
+      held = limits.runBytes;
+      throw spent();
+    }
+  };
+  /** A request made once the budget is spent could only fail, so it is never sent. */
+  const fetchLeft = (path: string) => {
+    if (held >= limits.runBytes) throw spent();
+    return get(path);
   };
   // A 404 or a folder is no file. A folder answers with its JSON listing, not raw text.
   const fetchFile = async (path: string, maxBytes: number): Promise<string | undefined> => {
-    const res = await get(path);
+    const res = await fetchLeft(path);
     if (res.status === 404) return undefined;
     if (!res.ok) throw await failed(res, path);
     if (!res.headers.get("content-type")?.startsWith("application/vnd.github.raw")) {
       await res.body?.cancel();
       return undefined;
     }
-    return keep(await readCapped(res, Math.min(maxBytes, limits.fileBytes)));
+    return take(res, Math.min(maxBytes, limits.fileBytes));
   };
   const fetchListing = async (dir: string, maxBytes: number): Promise<string[]> => {
     const path = dir === "." ? "" : dir;
-    const res = await get(path);
+    const res = await fetchLeft(path);
     if (!res.ok) throw await failed(res, path);
-    const listing: unknown = JSON.parse(keep(await readCapped(res, maxBytes)));
+    const listing: unknown = JSON.parse(await take(res, maxBytes));
     if (!Array.isArray(listing)) throw new Error(`GitHub listed ${path || "the repo root"} at ${sha} as a file, not a folder.`);
     // The contents API lists at most 1,000 entries, so a longer listing may leave out a module.
     if (listing.length >= 1000) throw new TooLarge();

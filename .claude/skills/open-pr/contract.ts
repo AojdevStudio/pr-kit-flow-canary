@@ -8,8 +8,8 @@
  *
  * The repo's TLA+ models live in a committed list, FLOW_LIST. CI runs every model in it at the PR head
  * (flow.ts), so the commit that a merge pins also fixes which models ran. The Flow section states intent:
- * the list entries the PR adds or changes, or `None: <reason>`. The contract reads only its shape.
- * CI checks it against the list (flowListViolations).
+ * the list entries the PR adds, changes, or removes, or `None: <reason>`. The contract reads only its shape.
+ * CI and the merge gate both check it against the list (flowListViolations).
  */
 
 export const SECTIONS = ["Problem", "Change", "Flow", "Proof", "Review", "Merge danger"] as const;
@@ -180,7 +180,7 @@ const MIN_NONE_WORDS = 4;
 /** A repo-relative path: plain segments, none of them `.` or `..`. */
 const REPO_PATH = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[\w.@+-]+(?:\/[\w.@+-]+)*$/;
 const ENTRY_FORM = '"Model: <path>.tla", "Passes: <path>.cfg", then one or more "Fails: <path>.cfg" lines';
-const FLOW_FORM = `Write either "None: <why no step of this change can run out of order>" alone, or the ${FLOW_LIST} entries this PR adds or changes, each as ${ENTRY_FORM}.`;
+const FLOW_FORM = `Write either "None: <why no step of this change can run out of order>" alone, or the ${FLOW_LIST} entries this PR adds, changes, or removes, each as ${ENTRY_FORM}.`;
 
 /** Reads Model, Passes, and Fails lines into model groups, or the reason they do not form them. */
 function parseModels(lines: string[]): FlowModel[] | string {
@@ -245,21 +245,60 @@ export function parseFlowList(text: string): FlowModel[] | string {
 /** One entry's identity: its spec, its Passes config, and its Fails configs in any order. */
 export const modelKey = ({ spec, passes, fails }: FlowModel): string => JSON.stringify([spec, passes, [...fails].sort()]);
 
+/** The most FLOW_LIST may hold. CI reads it with this cap, and the gate refuses a longer one the same way. */
+export const FLOW_LIST_BYTES = 1024 ** 2;
+export const flowListTooLarge = (side: "head" | "merge base"): Violation => ({
+  rule: "flow",
+  message: `${FLOW_LIST} at the PR ${side} is over the ${FLOW_LIST_BYTES / 1024} KB limit for one file. Nothing ran.`,
+});
+
+const entryText = (m: FlowModel) => `Model ${m.spec} with Passes ${m.passes} and Fails ${m.fails.join(", ")}`;
+
 /**
- * What CI checks between a passing body's Flow and the list at the head: each entry the body names is in
- * the list, and a PR whose diff touches the list names at least one entry.
+ * The one rule CI and the merge gate both apply to a passing body's Flow. It reads the list's text at the PR's merge
+ * base and at its head, undefined where the commit has no list, so it needs no file list and a PR of any size gets
+ * the same answer. It returns the head's models, which CI runs, and the violations.
+ *
+ * - Each entry Flow names is in the list at the head or at the merge base, so a PR that removes entries can name them.
+ * - Flow names every entry the PR adds or changes: each head entry the merge base lacks.
+ * - Flow names every entry the PR removes: each merge-base entry whose spec no head entry has. An entry whose spec
+ *   stays counts as changed, and naming its new form covers it.
+ * - None passes only when the PR adds, changes, and removes no entry. Comments, blank lines, and order are not entries.
+ *
+ * A merge base whose list does not parse counts as empty, so the PR that fixes it names each head entry and passes.
  */
-export function flowListViolations(flow: Flow, listed: FlowModel[], touchesList: boolean): Violation[] {
-  const keys = new Set(listed.map(modelKey));
+export function flowListViolations(flow: Flow, base: string | undefined, head: string | undefined): { listed: FlowModel[]; violations: Violation[] } {
   const v: Violation[] = [];
+  const read = (text: string | undefined, side: "head" | "merge base"): FlowModel[] | Violation => {
+    if (text === undefined) return [];
+    if (new TextEncoder().encode(text).length > FLOW_LIST_BYTES) return flowListTooLarge(side);
+    const parsed = parseFlowList(text);
+    return typeof parsed === "string" ? { rule: "flow", message: parsed } : [...new Map(parsed.map((m) => [modelKey(m), m])).values()];
+  };
+  const atHead = read(head, "head");
+  if (!Array.isArray(atHead)) return { listed: [], violations: [atHead] };
+  const atBase = read(base, "merge base");
+  const before = Array.isArray(atBase) ? atBase : [];
+  const headKeys = new Set(atHead.map(modelKey));
+  const baseKeys = new Set(before.map(modelKey));
+  const headSpecs = new Set(atHead.map((m) => m.spec));
+  const added = atHead.filter((m) => !baseKeys.has(modelKey(m)));
+  const removed = before.filter((m) => !headSpecs.has(m.spec));
+  const named = new Set(flow.kind === "models" ? flow.models.map(modelKey) : []);
   if (flow.kind === "models") {
-    for (const m of flow.models.filter((m) => !keys.has(modelKey(m)))) {
-      v.push({ rule: "flow", message: `Flow names Model ${m.spec} with Passes ${m.passes} and Fails ${m.fails.join(", ")}, but ${FLOW_LIST} at the PR head has no such entry. Add it to the list, or copy the entry from the list as it stands.` });
+    for (const m of flow.models.filter((m) => !headKeys.has(modelKey(m)) && !baseKeys.has(modelKey(m)))) {
+      v.push({ rule: "flow", message: `Flow names ${entryText(m)}, but ${FLOW_LIST} has no such entry at the PR head or at its merge base. Copy the entry from the list as it stands.` });
     }
-  } else if (touchesList) {
-    v.push({ rule: "flow", message: `the PR changes ${FLOW_LIST}, so Flow names at least one entry from it instead of None. Copy each entry this PR adds or changes from the list.` });
+  } else if (added.length + removed.length > 0) {
+    v.push({ rule: "flow", message: `the PR adds, changes, or removes ${FLOW_LIST} entries, so Flow names each of them instead of None.` });
   }
-  return v;
+  for (const m of added.filter((m) => !named.has(modelKey(m)))) {
+    v.push({ rule: "flow", message: `the PR adds or changes the ${FLOW_LIST} entry ${entryText(m)}, but Flow does not name it. Copy it from the list at the head.` });
+  }
+  for (const m of removed.filter((m) => !named.has(modelKey(m)))) {
+    v.push({ rule: "flow", message: `the PR removes the ${FLOW_LIST} entry ${entryText(m)}, but Flow does not name it. Copy it from the list at the merge base.` });
+  }
+  return { listed: atHead, violations: v };
 }
 
 /** The title rule alone, for an edit that changes only the title. */
@@ -381,7 +420,15 @@ export function checkPullRequest(input: PullRequest): Verdict {
 
   const found = new Map<Section, string>();
   let cursor = -1;
+  // Every check below reads one section per name, so a second heading the parser reads would hold content no check
+  // reads (#215). Where the parser and GitHub's rendering disagree on what a heading is, #233 tracks it.
+  const repeated = new Set<Section>();
   for (const name of SECTIONS) {
+    const count = sections.filter((s) => s.heading.toLowerCase() === name.toLowerCase()).length;
+    if (count > 1) {
+      repeated.add(name);
+      v.push({ rule: "section", message: `"## ${name}" appears ${count} times. Put all of its content under one "## ${name}" heading.` });
+    }
     const at = sections.findIndex((s, i) => i > cursor && s.heading.toLowerCase() === name.toLowerCase());
     if (at < 0) {
       const exists = sections.some((s) => s.heading.toLowerCase() === name.toLowerCase());
@@ -401,10 +448,7 @@ export function checkPullRequest(input: PullRequest): Verdict {
 
   let flow: Flow | undefined;
   const flowText = found.get("Flow");
-  // Only the first Flow section is read, so a second one would state intent no check reads.
-  if (sections.filter((s) => s.heading.toLowerCase() === "flow").length > 1) {
-    v.push({ rule: "flow", message: 'the body has more than one "## Flow" heading. Put every entry under one Flow section.' });
-  } else if (flowText?.trim()) {
+  if (!repeated.has("Flow") && flowText?.trim()) {
     const f = parseFlow(flowText);
     if ("rule" in f) v.push(f);
     else flow = f;

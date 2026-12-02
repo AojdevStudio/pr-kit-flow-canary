@@ -49,7 +49,7 @@ export interface Axes {
 
 const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 /** Each GitHub or Jev request gets this long, so a hung request ends in an error status. */
-const REQUEST_TIMEOUT_MS = 30_000;
+export const REQUEST_TIMEOUT_MS = 30_000;
 /**
  * Jev reads at most 32k tokens per question: the state plus that one question
  * (docs.typesafe.ai/models). Bound the complete request by UTF-8 bytes instead of assuming four
@@ -58,9 +58,9 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const REQUEST_BYTE_BUDGET = 30_000;
 /** The lowest radius a PR gets when any line reached Jev only as an unreadableLine marker (Ossie, 2026-11-13). */
 const HIDDEN_LINE_FLOOR: Radius = "high";
-/** Bound model work and keep scoring inside the workflow's five-minute job limit. */
+/** Bound model work and keep scoring inside the workflow's job limit (merge-danger.yml timeout-minutes). */
 const MAX_PARTS = 24;
-const SCORING_REQUEST_WINDOWS = 6;
+export const SCORING_REQUEST_WINDOWS = 6;
 /** GitHub caps a commit status description at 140 characters. */
 const DESCRIPTION_MAX = 140;
 /** Where the homelab-ci runner keeps Jev's key, written from BWS (ROLLOUT.md). */
@@ -459,9 +459,31 @@ async function ask(run: ScoreRun, key: string, state: JevState): Promise<Rated |
   return rate(answer);
 }
 
+/**
+ * The PR as it is now: head, base, title, and body from the API, not the event payload.
+ * The workflow groups runs by PR and event head and cancels the run in progress, and events
+ * reach the group in any order. So an older edit's run can cancel the newer edit's run on the
+ * same head. Reading the live PR makes the surviving run score the current title and body.
+ * When the head moved, the caller posts nothing: land-pr refuses a status whose run GitHub
+ * records for another head, and the new head's own run scores it. The kit source models this
+ * in specs/ScorerRace.tla.
+ */
+async function livePr(run: Pick<ScoreRun, "api" | "repo" | "token" | "fetch" | "timeoutMs">, number: number): Promise<PullEvent> {
+  const res = await run.fetch(`${run.api}/repos/${run.repo}/pulls/${number}`, {
+    headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${run.token}`, "X-GitHub-Api-Version": "2022-11-28" },
+    signal: AbortSignal.timeout(run.timeoutMs ?? REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`GitHub answered ${res.status} for PR #${number}: ${firstLine(await res.text())}`);
+  return parseEvent({ pull_request: await res.json() });
+}
+
 /** Scores the PR and posts the status. Throws only when GitHub refuses the status itself. */
 export async function score(run: ScoreRun): Promise<Outcome> {
-  const outcome = await judge(run).catch((err: unknown): Outcome => ({ state: "error", why: `the scorer failed: ${err instanceof Error ? err.message : String(err)}` }));
+  return post(run, await judge(run).catch((err: unknown): Outcome => ({ state: "error", why: `the scorer failed: ${err instanceof Error ? err.message : String(err)}` })));
+}
+
+/** Posts the outcome as the status on the event's head. Throws only when GitHub refuses the status itself. */
+async function post(run: ScoreRun, outcome: Outcome): Promise<Outcome> {
   const description = outcome.state === "success" ? describeOutcome(outcome) : `Not rated: ${outcome.why}`;
   const res = await run.fetch(`${run.api}/repos/${run.repo}/statuses/${run.event.headSha}`, {
     method: "POST",
@@ -482,18 +504,28 @@ if (import.meta.main) {
   };
   if (!values.event) throw new Error("usage: bun score.ts --event <path>");
   const repo = env("GITHUB_REPOSITORY");
-  const event = parseEvent(JSON.parse(readFileSync(values.event, "utf8")));
-  const outcome = await score({
-    event,
-    repo,
-    token: env("GITHUB_TOKEN"),
+  const github = { repo, token: env("GITHUB_TOKEN"), api: process.env.GITHUB_API_URL ?? "https://api.github.com", fetch };
+  const saved = parseEvent(JSON.parse(readFileSync(values.event, "utf8")));
+  const run: ScoreRun = {
+    ...github,
+    event: saved,
     key: process.env.TYPESAFE_API_KEY || undefined,
     keyFile: KEY_FILE,
-    api: process.env.GITHUB_API_URL ?? "https://api.github.com",
     runUrl: `${process.env.GITHUB_SERVER_URL ?? "https://github.com"}/${repo}/actions/runs/${env("GITHUB_RUN_ID")}`,
     runAttempt: env("GITHUB_RUN_ATTEMPT"),
-    fetch,
-  });
+  };
+  const event = await livePr(github, saved.number).catch((err: unknown): Failed => ({ state: "error", why: `the scorer could not read the live PR: ${err instanceof Error ? err.message : String(err)}` }));
+  if ("state" in event) {
+    // The event is the only known set of inputs when the live read fails.
+    await post(run, event);
+    console.error(`${STATUS_CONTEXT}: error. ${event.why}`);
+    process.exit(1);
+  }
+  if (event.headSha !== saved.headSha) {
+    console.log(`${STATUS_CONTEXT}: skipped. The head moved from ${saved.headSha.slice(0, 7)} to ${event.headSha.slice(0, 7)}, and the run for ${event.headSha.slice(0, 7)} scores it.`);
+    process.exit(0);
+  }
+  const outcome = await score({ ...run, event });
   if (outcome.state === "success") {
     console.log(evidenceLine(event, outcome.radius));
     console.log(`${STATUS_CONTEXT}: ${describeOutcome(outcome)}`);
