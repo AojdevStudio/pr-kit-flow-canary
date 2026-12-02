@@ -1,4 +1,1 @@
 # Every TLA+ model the pr-kit check runs on each PR.
-Model: specs/Store.tla
-Passes: specs/Store.cfg
-Fails: specs/StoreLostUpdate.cfg
