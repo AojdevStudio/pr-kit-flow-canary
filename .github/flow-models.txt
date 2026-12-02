@@ -2,3 +2,8 @@
 Model: specs/Store.tla
 Passes: specs/Store.cfg
 Fails: specs/StoreLostUpdate.cfg
+
+Model: specs/Store.tla
+Passes: specs/Store.cfg
+Fails: specs/StoreLostUpdate.cfg
+Fails: specs/Store.cfg
