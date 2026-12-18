@@ -76,3 +76,31 @@ jobs:
         run: bun .claude/skills/open-pr/check.ts --event "$GITHUB_EVENT_PATH"
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+  # The gate of record (AojdevStudio/shared-workflows packages/pr-kit/gate.ts, vendored without its
+  # release revision line). A PR that changes a workflow, action, hook, or gate file passes only when
+  # pullfrog-approval from app 1768019 passed its exact head. It reads the PR through the API only.
+  gate:
+    name: Gate of record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .claude/gate
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
+          bun-version: 1.4.4
+        env:
+          HOME: ${{ runner.temp }}/setup-bun
+      - name: Gate of record
+        run: bun .claude/gate/gate.ts --event "$GITHUB_EVENT_PATH"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
