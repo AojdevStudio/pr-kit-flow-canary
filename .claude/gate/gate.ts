@@ -65,10 +65,13 @@ export function protectedPaths(paths: readonly string[]): string[] {
  * another app makes the verdict ambiguous, so the gate refuses it. Among the bot's runs the newest decides,
  * as GitHub's own required-check rule does.
  */
-export function decide(head: string, changed: readonly string[], runs: readonly CheckRun[]): Decision {
+export function decide(head: string, changed: readonly string[], runs: readonly CheckRun[], grants: readonly string[] = []): Decision {
   const hit = protectedPaths(changed);
   if (hit.length === 0) return { ok: true, line: `Gate: pass. No protected path among ${changed.length} changed path(s).` };
   const shown = `${hit.slice(0, 10).join(", ")}${hit.length > 10 ? `, and ${hit.length - 10} more` : ""}`;
+  if (grants.length > 0) {
+    return { ok: false, line: `Gate: fail. A changed workflow grants a job an OIDC token (${grants.join("; ")}). That job can mint the review bot's token and post its verdict, so no bot pass clears this PR. The owner lands it.` };
+  }
   const named = runs.filter((r) => r.name === VERDICT_CHECK && r.headSha === head);
   const foreign = named.filter((r) => r.appId !== VERDICT_APP_ID);
   if (foreign.length > 0) {
@@ -86,6 +89,29 @@ export function decide(head: string, changed: readonly string[], runs: readonly 
 
 type Fields = Record<string, unknown>;
 const fieldsOf = (x: unknown): Fields | undefined => (typeof x === "object" && x !== null && !Array.isArray(x) ? (x as Fields) : undefined);
+
+const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/iu;
+const grantsToken = (permissions: unknown): boolean =>
+  permissions === "write-all" || fieldsOf(permissions)?.["id-token"] === "write";
+
+/**
+ * Where a workflow file gives a job an OIDC token: `id-token: write` or `write-all`, at workflow or job level.
+ * A file that does not parse counts as a grant, since the gate cannot prove it holds none.
+ */
+export function tokenGrants(path: string, text: string): string[] {
+  let doc: Fields | undefined;
+  try {
+    doc = fieldsOf(Bun.YAML.parse(text));
+  } catch {
+    return [`${path} does not parse`];
+  }
+  if (doc === undefined) return [`${path} is not a workflow mapping`];
+  const out = grantsToken(doc.permissions) ? [`${path} workflow permissions`] : [];
+  for (const [id, job] of Object.entries(fieldsOf(doc.jobs) ?? {})) {
+    if (grantsToken(fieldsOf(job)?.permissions)) out.push(`${path} job ${id}`);
+  }
+  return out;
+}
 
 export function parseCheckRun(x: unknown): CheckRun {
   const f = fieldsOf(x);
@@ -110,16 +136,17 @@ export function regateTarget(head: string, verdicts: readonly CheckRun[], gates:
 
 type Get = (endpoint: string) => Promise<unknown>;
 
-function client(repo: string, method = "GET"): (endpoint: string) => Promise<unknown> {
+function client(repo: string, method = "GET", accept = "application/vnd.github+json"): (endpoint: string) => Promise<unknown> {
   const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN is not set, so the pull request cannot be read");
   const api = process.env.GITHUB_API_URL ?? "https://api.github.com";
   return async (endpoint) => {
     const res = await fetch(`${api}/repos/${repo}/${endpoint}`, {
       method,
-      headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
+      headers: { Accept: accept, Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
     });
     if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${method} ${repo} ${endpoint}`);
+    if (accept.endsWith(".raw")) return res.text();
     return res.status === 204 || res.status === 201 ? {} : res.json();
   };
 }
@@ -199,8 +226,19 @@ async function main(): Promise<number> {
     if (typeof f?.filename !== "string") throw new Error(`GitHub returned a changed file without a name for ${repo}#${number}`);
     return typeof f.previous_filename === "string" ? [f.filename, f.previous_filename] : [f.filename];
   });
-  const runs = protectedPaths(changed).length === 0 ? [] : await checkRuns(get, head, VERDICT_CHECK);
-  const decision = decide(head, changed, runs);
+  const touched = protectedPaths(changed).length > 0;
+  // Each workflow file the PR adds or changes, read at the head as text. It is data here, never run.
+  const workflows = touched
+    ? files.flatMap((entry) => {
+        const f = fieldsOf(entry);
+        return typeof f?.filename === "string" && f.status !== "removed" && WORKFLOW_FILE.test(f.filename) ? [f.filename] : [];
+      })
+    : [];
+  const raw = client(repo, "GET", "application/vnd.github.raw");
+  const grantsOf = async (path: string): Promise<string[]> => tokenGrants(path, String(await raw(`contents/${path}?ref=${head}`)));
+  const grants = (await Promise.all(workflows.map(grantsOf))).flat();
+  const runs = touched ? await checkRuns(get, head, VERDICT_CHECK) : [];
+  const decision = decide(head, changed, runs, grants);
   console.log(decision.line);
   return decision.ok ? 0 : 1;
 }
