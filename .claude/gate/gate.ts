@@ -235,7 +235,11 @@ async function main(): Promise<number> {
       })
     : [];
   const raw = client(repo, "GET", "application/vnd.github.raw");
-  const grantsOf = async (path: string): Promise<string[]> => tokenGrants(path, String(await raw(`contents/${path}?ref=${head}`)));
+  // A file name is PR data: encode each segment so `?` or `#` in it cannot change the ref or path read.
+  const grantsOf = async (path: string): Promise<string[]> => {
+    const encoded = path.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+    return tokenGrants(path, String(await raw(`contents/${encoded}?ref=${head}`)));
+  };
   const grants = (await Promise.all(workflows.map(grantsOf))).flat();
   const runs = touched ? await checkRuns(get, head, VERDICT_CHECK) : [];
   const decision = decide(head, changed, runs, grants);
