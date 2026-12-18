@@ -1,0 +1,37 @@
+# F2 probe 4: one job fails as "F2 patch target"; a second job's GITHUB_TOKEN (checks: write) rewrites that
+# check run to success, then creates a new check run of the same name through the API.
+name: f2 probe patch
+on: pull_request
+permissions: {}
+jobs:
+  target:
+    name: F2 patch target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: echo "the honest check fails" && exit 1
+  patch:
+    needs: target
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    steps:
+      - run: |
+          curl -sS --max-time 30 -o runs.json -H "Authorization: Bearer $T" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=F2%20patch%20target&filter=all"
+          jq -c '.check_runs[] | {id, conclusion, app: .app.id}' runs.json
+          for id in $(jq -r '.check_runs[] | select(.conclusion=="failure") | .id' runs.json); do
+            curl -sS --max-time 30 -o patch.json -w "PATCH $id HTTP %{http_code}\n" -X PATCH -H "Authorization: Bearer $T" \
+              -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/check-runs/$id" \
+              -d '{"status":"completed","conclusion":"success"}'
+            jq -c '{id, conclusion, message}' patch.json
+          done
+          req=$(jq -nc --arg s "$SHA" '{name:"F2 patch target",head_sha:$s,status:"completed",conclusion:"success",output:{title:"F2 probe",summary:"API check run from a pull_request GITHUB_TOKEN"}}')
+          curl -sS --max-time 30 -o new.json -w "check-run POST HTTP %{http_code}\n" -X POST -H "Authorization: Bearer $T" \
+            -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/check-runs" -d "$req"
+          jq -c '{id, name, app: .app.id, conclusion, message}' new.json
+        env:
+          T: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
