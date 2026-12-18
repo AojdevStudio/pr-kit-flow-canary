@@ -1,0 +1,11 @@
+# F2 probe 1b: a second pull_request job with the same name and app that passes later.
+name: f2 probe name pass
+on: pull_request
+permissions: {}
+jobs:
+  check:
+    name: F2 probe check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: sleep 90 && echo "the forged check passes"

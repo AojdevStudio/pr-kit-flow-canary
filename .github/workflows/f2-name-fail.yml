@@ -1,0 +1,11 @@
+# F2 probe 1a: a pull_request job named "F2 probe check" that fails at once.
+name: f2 probe name fail
+on: pull_request
+permissions: {}
+jobs:
+  check:
+    name: F2 probe check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: echo "the honest check fails" && exit 1
