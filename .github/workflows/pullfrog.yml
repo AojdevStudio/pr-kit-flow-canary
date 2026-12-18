@@ -32,9 +32,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Run agent
-        uses: pullfrog/pullfrog@4fe55647c66683c209243f2171b013c760d125a7 # v0
+        uses: pullfrog/pullfrog@d4ce1ef1d8aded8c366716559453c0d967e29837 # v0
         with:
           prompt: ${{ inputs.prompt }}
           push: disabled
         env:
           TMPDIR: ${{ runner.temp }}
+          # The SHA pin fixes the code only with this set: the action otherwise installs the newest release in its range.
+          PULLFROG_EXACT_VERSION: "1"
