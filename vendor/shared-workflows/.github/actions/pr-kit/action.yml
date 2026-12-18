@@ -1,0 +1,49 @@
+name: PR kit body, evidence, and Flow check
+description: >-
+  Validates the PR body contract, enforces visual proof (screenshots, screen recordings for interaction
+  changes, before/after for visible fixes) and nonvisual execution evidence, and runs committed Flow
+  TLA+ models without checking out PR code.
+inputs:
+  github-token:
+    description: Token with contents:read and pull-requests:read.
+    default: ${{ github.token }}
+  ui-include:
+    description: Optional newline- or comma-separated UI path globs overriding defaults.
+    required: false
+    default: ""
+  ui-exclude:
+    description: Optional newline- or comma-separated UI path globs to exclude.
+    required: false
+    default: ""
+  require-caption:
+    description: Optional override for `pr-evidence head <sha>` captions ("true", "false", or empty to use .github/pr-kit.json defaulting to true).
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      id: setup-bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      continue-on-error: true
+      with:
+        no-cache: true
+        bun-version: 1.4.4
+      env:
+        HOME: ${{ runner.temp }}/setup-bun
+    - name: Retry Setup Bun
+      if: steps.setup-bun.outcome == 'failure'
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        no-cache: true
+        bun-version: 1.4.4
+      env:
+        HOME: ${{ runner.temp }}/setup-bun
+    - name: Run PR kit check
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PR_KIT_UI_INCLUDE: ${{ inputs.ui-include }}
+        PR_KIT_UI_EXCLUDE: ${{ inputs.ui-exclude }}
+        PR_KIT_REQUIRE_CAPTION: ${{ inputs.require-caption }}
+      run: bun "$GITHUB_ACTION_PATH/../../../packages/pr-kit/check.ts" --event "$GITHUB_EVENT_PATH"

@@ -1,0 +1,366 @@
+/**
+ * Runs the TLA+ models the repo's committed list names (FLOW_LIST in contract.ts).
+ * check.ts calls it in the pr-kit workflow, which runs on pull_request_target and never checks out PR code.
+ */
+
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
+import type { FlowModel } from "./contract";
+
+export const EVERYSTATE = {
+  version: "0.4.3",
+  url: "https://github.com/mattzcarey/everystate/releases/download",
+  sha256: {
+    "linux-x64": "26161aee384d53a5872574161ca1c841bc5609143b5cc676a7b37443fbafa28d",
+    "linux-arm64": "563d074b2cc78e8f807742263ddba347a5b2e605d574f48cfd3674aaca6d4d05",
+    "darwin-x64": "67873728983683c5baf6c092eb1647e25b68b1d6fa8860b7684ba318be1dfcc",
+    "darwin-arm64": "0e66f2306b6160ca1460a8948db09131a993fa841cdd7e383569e2cbedf5933c",
+  } as Record<string, string>,
+};
+
+const REFUSED = new Map<string, string>([
+  ["IOUtils", "runs commands, reads the environment, and reads and writes files"],
+  ["CSV", "reads and writes files"],
+  ["Json", "reads and writes files"],
+  ["CBOR", "reads and writes files"],
+  ["ShiViz", "loads Json, which reads and writes files"],
+  ...[
+    "GraphViz", "HTML", "SVG", "Toolbox", "DifferentialEquations", "DyadicRationals", "RealTime", "Quorum", "TLAPS",
+    ...["Bags", "FiniteSet", "FiniteSetsExt", "Folds", "Function", "Graph", "Quorum", "Sequence", "SequencesExt"].flatMap((m) => [`${m}Theorems`, `${m}Theorems_proofs`]),
+    "NaturalsInduction", "NaturalsInduction_proofs", "WellFoundedInduction", "WellFoundedInduction_proofs",
+  ].map((m): [string, string] => [m, "is built into everystate but not vetted for this check"]),
+]);
+
+export interface Limits {
+  timeoutMs: number;
+  memoryBytes: number;
+  fileBytes: number;
+  inputBytes: number;
+  runBytes: number;
+}
+
+export const LIMITS: Limits = { timeoutMs: 120_000, memoryBytes: 2 * 1024 ** 3, fileBytes: 1024 ** 2, inputBytes: 4 * 1024 ** 2, runBytes: 64 * 1024 ** 2 };
+
+export interface Head {
+  read(path: string, maxBytes: number): Promise<string | undefined>;
+  modules(dir: string, maxBytes: number): Promise<string[]>;
+}
+
+export interface ModelVerdict {
+  ok: boolean;
+  line: string;
+  detail?: string | undefined;
+}
+
+const EXIT: Record<number, string> = {
+  0: "no violation",
+  10: "an assumption violation",
+  150: "a parse error",
+  151: "a config error",
+};
+const VIOLATION = new Set([11, 12, 13]);
+const RESULT_CHARS = 1024 ** 2;
+
+class Refused extends Error {}
+export class TooLarge extends Error {}
+export class RunLimit extends Error {}
+
+function budgeted(read: Head["read"], limits: Limits): (path: string) => Promise<string | undefined> {
+  let left = limits.inputBytes;
+  return async (path) => {
+    const max = Math.min(limits.fileBytes, left);
+    const over = () =>
+      new Refused(
+        max === limits.fileBytes
+          ? `${path} is over the ${limits.fileBytes / 1024} KB limit for one file. Nothing ran.`
+          : `${path} takes the model's files over the ${limits.inputBytes / 1024} KB limit for one model. Nothing ran.`,
+      );
+    let text: string | undefined;
+    try {
+      text = await read(path, max);
+    } catch (e) {
+      if (e instanceof TooLarge) throw over();
+      throw e;
+    }
+    if (text === undefined) return undefined;
+    const bytes = Buffer.byteLength(text);
+    if (bytes > max) throw over();
+    left -= bytes;
+    return text;
+  };
+}
+
+async function collect(spec: string, head: Head, take: (path: string) => Promise<string | undefined>, limits: Limits): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  const vet = (path: string, text: string) => {
+    const named = text.match(/\w+/gu)?.find((word) => REFUSED.has(word));
+    if (named !== undefined) {
+      throw new Refused(`${path} names module ${named}, which ${REFUSED.get(named) ?? "is refused"}. Nothing ran. Model the flow without it, keep the name out of comments too, and keep files that use it out of the spec's folder.`);
+    }
+    files.set(posix.basename(path), text);
+  };
+  const specText = await take(spec);
+  if (specText === undefined) throw new Refused(`${spec}, named by the model list, is missing at the PR head.`);
+  vet(spec, specText);
+  let listed: string[];
+  try {
+    listed = await head.modules(posix.dirname(spec), limits.fileBytes);
+  } catch (e) {
+    if (e instanceof TooLarge) throw new Refused(`the folder of ${spec} lists more files than the check reads. Nothing ran.`);
+    throw e;
+  }
+  for (const path of listed.filter((p) => p !== spec)) {
+    // oxlint-disable-next-line eslint/no-await-in-loop
+    const text = await take(path);
+    if (text !== undefined) vet(path, text);
+  }
+  return files;
+}
+
+type RunEnd =
+  | { kind: "exit"; code: number; status?: string | undefined; property?: string | undefined }
+  | { kind: "signal"; signal: string }
+  | { kind: "timeout" }
+  | { kind: "memory" }
+  | { kind: "partial"; queue: unknown }
+  | { kind: "empty" };
+
+function resultOf(last: string): Map<string, unknown> | undefined {
+  try {
+    const result: unknown = JSON.parse(last);
+    return typeof result === "object" && result !== null ? new Map(Object.entries(result)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function finished(result: Map<string, unknown> | undefined): { done: true } | { done: false; queue: unknown } | { done: false; empty: true } {
+  if (!result) return { done: false, queue: "no result line" };
+  if (result.get("status") !== "ok" || result.get("queue") !== 0) return { done: false, queue: result.get("queue") ?? "no queue count" };
+  const distinct = result.get("distinct");
+  return typeof distinct === "number" && distinct > 0 ? { done: true } : { done: false, empty: true };
+}
+
+function rss(pid: number): number {
+  const r = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+  return Number(r.stdout.toString().trim() || 0) * 1024;
+}
+
+async function runOnce(binary: string, dir: string, spec: string, config: string, limits: Limits): Promise<{ end: RunEnd; tail: string }> {
+  const proc = Bun.spawn([binary, "-json", "-config", config, spec], { cwd: dir, env: { PATH: "/usr/bin:/bin", HOME: dir }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  let stopped: RunEnd | undefined;
+  const stop = (why: RunEnd) => {
+    stopped ??= why;
+    proc.kill("SIGKILL");
+  };
+  const timer = setTimeout(() => stop({ kind: "timeout" }), limits.timeoutMs);
+  const watch = setInterval(() => {
+    if (rss(proc.pid) > limits.memoryBytes) stop({ kind: "memory" });
+  }, 100);
+  const drain = async (stream: ReadableStream<Uint8Array>) => {
+    const decoder = new TextDecoder();
+    let kept = "";
+    let line = "";
+    let over = false;
+    let last = "";
+    const take = (text: string) => {
+      kept = (kept + text).slice(-4096);
+      text.split("\n").forEach((part, i) => {
+        if (i > 0) {
+          if (over || line.trim()) last = over ? "" : line;
+          line = "";
+          over = false;
+        }
+        if (over) return;
+        line += part;
+        if (line.length > RESULT_CHARS) {
+          over = true;
+          line = "";
+        }
+      });
+    };
+    for await (const chunk of stream) take(decoder.decode(chunk, { stream: true }));
+    take(decoder.decode());
+    return { tail: kept, last: over ? "" : line.trim() ? line : last };
+  };
+  const [code, out, err] = await Promise.all([proc.exited, drain(proc.stdout), drain(proc.stderr)]);
+  const tail = err.tail ? `${err.tail.trimEnd()}\n${out.tail}` : out.tail;
+  clearTimeout(timer);
+  clearInterval(watch);
+  if (stopped) return { end: stopped, tail };
+  if (proc.signalCode) return { end: { kind: "signal", signal: String(proc.signalCode) }, tail };
+  const result = resultOf(out.last);
+  if (code === 0) {
+    const search = finished(result);
+    if (!search.done) return { end: "empty" in search ? { kind: "empty" } : { kind: "partial", queue: search.queue }, tail };
+  }
+  const status = result?.get("status");
+  const property = result?.get("name");
+  return { end: { kind: "exit", code, status: typeof status === "string" ? status : undefined, property: typeof property === "string" ? property : undefined }, tail };
+}
+
+function describe(end: RunEnd, limits: Limits): string {
+  if (end.kind === "timeout") return `ran past the ${limits.timeoutMs / 1000} s limit`;
+  if (end.kind === "memory") return `went over the ${Math.round(limits.memoryBytes / 1024 ** 2)} MB memory limit`;
+  if (end.kind === "signal") return `was killed by ${end.signal}`;
+  if (end.kind === "empty") return "searched no states (exit 0, but it found no initial state)";
+  if (end.kind === "partial") return `stopped before it searched every state (exit 0, queue ${String(end.queue)})`;
+  if (EXIT[end.code]) return `found ${EXIT[end.code]} (exit ${end.code})`;
+  if (end.status) return `ended with status ${end.status}${end.property ? ` on ${end.property}` : ""} (exit ${end.code})`;
+  return `ended with exit ${end.code}`;
+}
+
+const quote = (tail: string) => tail.trimEnd().split("\n").slice(-15).map((l) => `  | ${l}`).join("\n");
+
+export async function checkModel(model: FlowModel, head: Head, binary: string, limits: Limits = LIMITS): Promise<ModelVerdict> {
+  const fail = (why: string, detail?: string): ModelVerdict => ({ ok: false, line: `FAIL ${model.spec}: ${why}`, detail });
+  const take = budgeted((path, max) => head.read(path, max), limits);
+  let files: Map<string, string>;
+  const configs: Array<{ path: string; text: string }> = [];
+  try {
+    files = await collect(model.spec, head, take, limits);
+    for (const path of [model.passes, ...model.fails]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const text = await take(path);
+      if (text === undefined) return fail(`${path} is missing at the PR head.`);
+      configs.push({ path, text });
+    }
+  } catch (e) {
+    if (e instanceof Refused) return fail(e.message);
+    throw e;
+  }
+
+  const dir = mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), "flow-model-"));
+  try {
+    for (const [name, text] of files) writeFileSync(join(dir, name), text);
+    configs.forEach(({ text }, i) => writeFileSync(join(dir, `config-${i}.cfg`), text));
+    const spec = join(dir, posix.basename(model.spec));
+    const results: string[] = [];
+    for (const [i, { path: config }] of configs.entries()) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const { end, tail } = await runOnce(binary, dir, spec, join(dir, `config-${i}.cfg`), limits);
+      const passes = i === 0;
+      const held = passes ? end.kind === "exit" && end.code === 0 : end.kind === "exit" && VIOLATION.has(end.code);
+      const what = `${passes ? "Passes" : "Fails"} ${config} ${describe(end, limits)}`;
+      if (!held) {
+        const need = passes ? "It must hold with no violation." : "A Fails config must end in a violation, exit 11, 12, or 13.";
+        return fail(`${what}. ${need}`, quote(tail));
+      }
+      results.push(what);
+    }
+    return { ok: true, line: `PASS ${model.spec}: ${results.join(". ")}.` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export async function installEverystate(root: string, url = EVERYSTATE.url): Promise<string> {
+  const platform = `${process.platform}-${process.arch}`;
+  const want = EVERYSTATE.sha256[platform];
+  if (!want) throw new Error(`everystate ${EVERYSTATE.version} has no pinned build for ${platform}. Run pr-kit on a Linux or macOS runner, x64 or arm64.`);
+  const asset = `everystate-${platform}.tar.gz`;
+  const download = async (): Promise<Uint8Array> => {
+    const res = await fetch(`${url}/v${EVERYSTATE.version}/${asset}`);
+    if (!res.ok) throw new Error(`downloading ${asset} answered ${res.status}.`);
+    return new Uint8Array(await res.arrayBuffer());
+  };
+  const data = await download().catch(download);
+  const got = new Bun.CryptoHasher("sha256").update(data).digest("hex");
+  if (got !== want) throw new Error(`${asset} has sha256 ${got}, but the kit pins ${want}. Nothing ran.`);
+  const dir = join(root, `everystate-${EVERYSTATE.version}`);
+  mkdirSync(dir, { recursive: true });
+  const tarball = join(dir, asset);
+  writeFileSync(tarball, data);
+  const tar = Bun.spawnSync(["tar", "--no-same-owner", "-xzf", tarball, "-C", dir], { stdout: "pipe", stderr: "pipe" });
+  if (tar.exitCode !== 0) throw new Error(`unpacking ${asset} failed: ${tar.stderr.toString().trim()}`);
+  const binary = join(dir, "everystate");
+  chmodSync(binary, 0o755);
+  return binary;
+}
+
+export type RunBudget = { held: number };
+
+export function readAtCommit(api: string, repo: string, sha: string, token: string, limits: Limits = LIMITS, budget: RunBudget = { held: 0 }): Head {
+  const get = (path: string) =>
+    fetch(`${api}/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, {
+      headers: { Accept: "application/vnd.github.raw+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
+    });
+  const failed = async (res: Response, path: string) => new Error(`GitHub answered ${res.status} for ${path || "the repo root"} at ${sha}: ${(await res.text()).split("\n")[0] ?? ""}`);
+  const spent = () => new RunLimit(`the model files this check reads go over the ${limits.runBytes / 1024 ** 2} MB limit for one run. Nothing more ran.`);
+  const take = async (res: Response, maxBytes: number): Promise<string> => {
+    const left = limits.runBytes - budget.held;
+    try {
+      const text = await readCapped(res, Math.min(maxBytes, left));
+      budget.held += Buffer.byteLength(text);
+      return text;
+    } catch (e) {
+      if (!(e instanceof TooLarge && left < maxBytes)) throw e;
+      budget.held = limits.runBytes;
+      throw spent();
+    }
+  };
+  const fetchLeft = (path: string) => {
+    if (budget.held >= limits.runBytes) throw spent();
+    return get(path);
+  };
+  const fetchFile = async (path: string, maxBytes: number): Promise<string | undefined> => {
+    const res = await fetchLeft(path);
+    if (res.status === 404) return undefined;
+    if (!res.ok) throw await failed(res, path);
+    if (!res.headers.get("content-type")?.startsWith("application/vnd.github.raw")) {
+      await res.body?.cancel();
+      return undefined;
+    }
+    return take(res, Math.min(maxBytes, limits.fileBytes));
+  };
+  const fetchListing = async (dir: string, maxBytes: number): Promise<string[]> => {
+    const path = dir === "." ? "" : dir;
+    const res = await fetchLeft(path);
+    if (!res.ok) throw await failed(res, path);
+    const listing: unknown = JSON.parse(await take(res, maxBytes));
+    if (!Array.isArray(listing)) throw new Error(`GitHub listed ${path || "the repo root"} at ${sha} as a file, not a folder.`);
+    if (listing.length >= 1000) throw new TooLarge();
+    return listing.flatMap((entry: unknown) => {
+      const fields = typeof entry === "object" && entry !== null ? new Map(Object.entries(entry)) : new Map<string, unknown>();
+      const name = fields.get("name");
+      const at = fields.get("path");
+      return fields.get("type") === "file" && typeof name === "string" && name.endsWith(".tla") && typeof at === "string" ? [at] : [];
+    });
+  };
+  const files = new Map<string, Promise<string | undefined>>();
+  const listings = new Map<string, Promise<string[]>>();
+  const once = <T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const loaded = load();
+    cache.set(key, loaded);
+    loaded.catch(() => cache.delete(key));
+    return loaded;
+  };
+  return {
+    async read(path, maxBytes) {
+      const text = await once(files, path, () => fetchFile(path, maxBytes));
+      if (text !== undefined && Buffer.byteLength(text) > maxBytes) throw new TooLarge();
+      return text;
+    },
+    modules: (dir, maxBytes) => once(listings, dir, () => fetchListing(dir, maxBytes)),
+  };
+}
+
+export async function readCapped(res: Response, maxBytes: number): Promise<string> {
+  if (Number(res.headers.get("content-length") ?? 0) > maxBytes) {
+    await res.body?.cancel();
+    throw new TooLarge();
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (res.body) {
+    for await (const chunk of res.body) {
+      total += chunk.byteLength;
+      if (total > maxBytes) throw new TooLarge();
+      chunks.push(chunk);
+    }
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
