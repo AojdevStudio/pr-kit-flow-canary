@@ -1,0 +1,87 @@
+name: pr-kit
+
+# Public-repo central PR kit caller. Runs on GitHub-hosted ubuntu-24.04 from the default branch
+# on pull_request_target and never checks out PR code or touches any private repository. The repo's
+# Actions policy must allow pull_request_target, workflow_run, and check_run for this file. The gate
+# and regate jobs need a public action repo built after the gate joins the public bundle.
+on:
+  pull_request_target:
+    # edited covers a base change: the gate must re-run from the new base.
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+  # The review bot's verdict lands after the gate ran. When its workflow ends or its verdict check finishes, re-run the gate.
+  workflow_run:
+    workflows: [Pullfrog]
+    types: [completed]
+  # GitHub filters check_run by type only, so every check that another app completes starts a run here in which every
+  # job is skipped (no runner, no minutes). The regate job's if: picks the bot's verdict.
+  check_run:
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# A PR's runs group by PR and head, so an edit cancels the older run for that head and the newer run decides.
+# Any other run gets a group of its own: a check finishing elsewhere must never cancel a regate.
+concurrency:
+  group: ${{ github.event_name == 'pull_request_target' && format('pr-kit-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('pr-kit-run-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  body:
+    name: PR body contract
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check the PR body and run the listed Flow models
+        uses: __PUBLIC_ACTION_REPO__/.github/actions/pr-kit@__CHANNEL__
+        with:
+          github-token: ${{ github.token }}
+
+  # The required check. A PR that changes a check definition (anything under .github, git hooks, or a path the repo
+  # lists in gateProtected) passes only after the review bot passed its exact head. It runs for every PR, forks and bots included.
+  gate:
+    name: Gate of record
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # contents: read lets the gate read the comparison, the file tree, the repo's protected list, and changed workflows as text.
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: __PUBLIC_ACTION_REPO__/.github/actions/pr-kit/gate@__CHANNEL__
+
+  regate:
+    name: Re-run the gate after a review
+    # The bot's review run ended, or its verdict check finished. Either can come first, and the check covers a verdict
+    # that landed while a gate was still running: regate waits for that run to end, then re-runs a gate that failed.
+    # A review run is one the Pullfrog app dispatched, as in .github/workflows/pullfrog-verdict-call.yml: a PR's own
+    # workflow named Pullfrog runs on another event and starts nothing here.
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'workflow_dispatch'
+        && github.event.workflow_run.actor.login == 'pullfrog[bot]'
+        && startsWith(github.event.workflow_run.display_title, 'Review ')) ||
+      (github.event_name == 'check_run' && github.event.check_run.name == 'pullfrog-approval' && github.event.check_run.app.id == 1768019)
+    runs-on: ubuntu-24.04
+    # Longer than the gate's own 10 minutes, so regate can wait out a gate that is still running.
+    timeout-minutes: 15
+    # One regate per verdict head, and one for the open-PR scan. A newer one in the same group waits and replaces only
+    # an older one still pending for the same head, which looks at the same gate.
+    concurrency:
+      group: pr-kit-regate-${{ github.event_name == 'check_run' && github.event.check_run.head_sha || 'open-prs' }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: __PUBLIC_ACTION_REPO__/.github/actions/pr-kit/gate@__CHANNEL__
+        with:
+          mode: regate

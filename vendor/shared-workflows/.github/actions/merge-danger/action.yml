@@ -1,0 +1,33 @@
+name: Merge danger scorer
+description: >-
+  Scores a pull request's merge danger with Jev (TypeSafe AI) from the API diff and posts the
+  `merge-danger` commit status on the exact head without checking out PR code.
+inputs:
+  github-token:
+    description: Token with contents:read, pull-requests:read, and statuses:write.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      id: setup-bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      continue-on-error: true
+      with:
+        no-cache: true
+        bun-version: 1.4.4
+      env:
+        HOME: ${{ runner.temp }}/setup-bun
+    - name: Retry Setup Bun
+      if: steps.setup-bun.outcome == 'failure'
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        no-cache: true
+        bun-version: 1.4.4
+      env:
+        HOME: ${{ runner.temp }}/setup-bun
+    - name: Run merge-danger scorer
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bun "$GITHUB_ACTION_PATH/../../../packages/pr-kit/score.ts" --event "$GITHUB_EVENT_PATH"

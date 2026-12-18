@@ -1,0 +1,33 @@
+name: merge-danger
+
+# Public-repo merge-danger caller. Runs on GitHub-hosted ubuntu-24.04 from the default branch
+# on pull_request_target and never checks out PR code or touches any private repository.
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: merge-danger-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  score:
+    name: Merge danger
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Score merge danger
+        uses: __PUBLIC_ACTION_REPO__/.github/actions/merge-danger@__CHANNEL__
+        with:
+          github-token: ${{ github.token }}
+        env:
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}

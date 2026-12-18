@@ -93,6 +93,12 @@ function parseGitDiffFiles(baseRef: string): ChangedFile[] {
   });
 }
 
+/** A malformed gateProtected is a warning here, not a failure, so the pull request that fixes it can pass. */
+function warnOf(config: PrKitConfig): PrKitConfig {
+  if (config.gateProtectedWarning !== undefined) console.log(`pr-kit: warning. ${config.gateProtectedWarning}`);
+  return config;
+}
+
 function readGitBaseConfig(baseRef: string): PrKitConfig | undefined {
   const verify = Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], { stdout: "pipe", stderr: "pipe" });
   if (verify.exitCode !== 0) throw new Error(`Cannot verify base ref ${baseRef} for .github/pr-kit.json.`);
@@ -106,7 +112,7 @@ function readGitBaseConfig(baseRef: string): PrKitConfig | undefined {
   if (type !== "blob") throw new Error(`.github/pr-kit.json on ${baseRef} is a ${type}, not a regular file.`);
   const raw = Bun.spawnSync(["git", "show", `${baseRef}:.github/pr-kit.json`], { stdout: "pipe", stderr: "pipe" });
   if (raw.exitCode !== 0) throw new Error(`Could not read .github/pr-kit.json on ${baseRef}: ${raw.stderr.toString().trim()}`);
-  return parsePrKitConfig(raw.stdout.toString(), `${baseRef}:.github/pr-kit.json`);
+  return warnOf(parsePrKitConfig(raw.stdout.toString(), `${baseRef}:.github/pr-kit.json`));
 }
 
 function parseChangedFileEntries(entry: unknown, what: string): ChangedFile[] {
@@ -184,7 +190,7 @@ async function readDefaultBranchConfig(
   if (!res.ok) {
     throw new Error(`GitHub answered ${res.status} for .github/pr-kit.json on ${defaultBranch}: ${(await res.text()).split("\n")[0] ?? ""}`);
   }
-  return parsePrKitConfig(await res.text(), `${repo}@${defaultBranch}:.github/pr-kit.json`);
+  return warnOf(parsePrKitConfig(await res.text(), `${repo}@${defaultBranch}:.github/pr-kit.json`));
 }
 
 async function fromEvent(path: string): Promise<EventPr> {

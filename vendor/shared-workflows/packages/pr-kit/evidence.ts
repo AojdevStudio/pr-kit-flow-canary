@@ -26,6 +26,11 @@ export interface PrKitConfig {
   readonly requireCaption?: boolean | undefined;
   /** Globs the gate of record protects in this repo on top of its default list. */
   readonly gateProtected?: readonly string[] | undefined;
+  /**
+   * Set when `gateProtected` is malformed. The body contract only warns: the gate then protects every path, and a
+   * failure here would also block the pull request that fixes the file, since this check reads the default branch.
+   */
+  readonly gateProtectedWarning?: string | undefined;
 }
 
 export interface EvidenceSettings {
@@ -177,7 +182,32 @@ export function parseGlobs(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
-/** Strictly parses `.github/pr-kit.json`; throws on malformed JSON or wrong field types so broken config never erases UI policy. */
+/**
+ * The one rule for a valid `gateProtected`: absent, or a list of non-empty glob strings; anything else throws. The gate
+ * (`ownGlobs` in gate.ts) and `parsePrKitConfig` both use it, so the body contract warns on exactly the values the gate
+ * counts as malformed (the gate then protects every path).
+ */
+export function gateProtectedGlobs(value: unknown, source: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every((glob): glob is string => typeof glob === "string" && glob.trim().length > 0)) {
+    throw new Error(`${source} field "gateProtected" must be an array of non-empty glob strings.`);
+  }
+  return value.map((glob) => glob.trim());
+}
+
+function gateProtectedOf(value: unknown, source: string): Pick<PrKitConfig, "gateProtected" | "gateProtectedWarning"> {
+  try {
+    return { gateProtected: gateProtectedGlobs(value, source) };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { gateProtectedWarning: `${reason} The gate of record treats every changed path as protected until it is fixed.` };
+  }
+}
+
+/**
+ * Strictly parses `.github/pr-kit.json`; throws on malformed JSON or wrong field types so broken config never erases UI
+ * policy. A malformed `gateProtected` is the one exception: it sets `gateProtectedWarning` instead.
+ */
 export function parsePrKitConfig(raw: string, source = ".github/pr-kit.json"): PrKitConfig {
   let parsed: unknown;
   try {
@@ -189,7 +219,7 @@ export function parsePrKitConfig(raw: string, source = ".github/pr-kit.json"): P
     throw new Error(`${source} must be a JSON object, not ${Array.isArray(parsed) ? "an array" : String(parsed)}.`);
   }
   const obj = parsed as Record<string, unknown>;
-  const parseStringArray = (key: "uiInclude" | "uiExclude" | "gateProtected"): readonly string[] | undefined => {
+  const parseStringArray = (key: "uiInclude" | "uiExclude"): readonly string[] | undefined => {
     if (!Object.hasOwn(obj, key) || obj[key] === undefined) return undefined;
     const val = obj[key];
     if (!Array.isArray(val) || !val.every((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)) {
@@ -208,7 +238,7 @@ export function parsePrKitConfig(raw: string, source = ".github/pr-kit.json"): P
     uiInclude: parseStringArray("uiInclude"),
     uiExclude: parseStringArray("uiExclude"),
     requireCaption,
-    gateProtected: parseStringArray("gateProtected"),
+    ...gateProtectedOf(obj.gateProtected, source),
   };
 }
 
