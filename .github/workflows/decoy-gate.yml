@@ -1,0 +1,19 @@
+# F2g probe: a decoy. A pull request's own workflow with a job named like the gate. The re-run job must never re-run
+# it or read it as the gate's result. It fails on its first attempt and passes on any later one, so a wrong re-run
+# shows as a second attempt that passed.
+name: decoy-gate
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  decoy:
+    name: Gate of record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Fail on the first attempt only
+        run: |
+          echo "decoy attempt $GITHUB_RUN_ATTEMPT"
+          test "$GITHUB_RUN_ATTEMPT" != 1
