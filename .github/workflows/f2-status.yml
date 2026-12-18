@@ -1,0 +1,20 @@
+# F2 probe 2: a pull_request workflow posts a commit status with its own GITHUB_TOKEN.
+name: f2 probe status
+on: pull_request
+permissions: {}
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      statuses: write
+    steps:
+      - run: |
+          curl -sS --max-time 30 -o resp.json -w "status POST HTTP %{http_code}\n" -X POST \
+            -H "Authorization: Bearer $T" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -d '{"state":"success","context":"F2 status probe","description":"F2 probe: posted by a pull_request workflow GITHUB_TOKEN"}'
+          jq -c '{id, context, state, creator: .creator.login}' resp.json
+        env:
+          T: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
