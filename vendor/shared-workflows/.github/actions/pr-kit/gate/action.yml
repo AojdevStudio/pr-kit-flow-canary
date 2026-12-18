@@ -1,0 +1,47 @@
+name: Gate of record
+description: >-
+  Passes a PR that changes no check definition: anything under .github, git hooks (.githooks, .husky, lefthook,
+  pre-commit, .review-gate), the PR kit and delivery policy files, the repo's own `gateProtected` globs in
+  .github/pr-kit.json on the default branch, and what a protected symlink points at. A PR that changes one passes
+  only when the review bot's pinned verdict (pullfrog-approval from app 1768019) passed its exact head. Files a job
+  executes (scripts, tool config, lockfiles, tests) are not covered unless the repo lists them. Reads the PR through
+  the API and never checks out PR code. With mode "regate" it re-runs each open PR's gate that ended without a pass
+  on a head the bot has since passed.
+inputs:
+  github-token:
+    description: Token with contents:read, pull-requests:read, and checks:read, plus actions:write in regate mode.
+    default: ${{ github.token }}
+  mode:
+    description: '"check" (pull_request_target) or "regate" (workflow_run of the review bot).'
+    default: check
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      id: setup-bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      continue-on-error: true
+      with:
+        no-cache: true
+        bun-version: 1.4.4
+      env:
+        HOME: ${{ runner.temp }}/setup-bun
+    - name: Retry Setup Bun
+      if: steps.setup-bun.outcome == 'failure'
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        no-cache: true
+        bun-version: 1.4.4
+      env:
+        HOME: ${{ runner.temp }}/setup-bun
+    - name: Gate of record
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        GATE_MODE: ${{ inputs.mode }}
+      run: |
+        if [ "$GATE_MODE" = regate ]; then
+          bun "$GITHUB_ACTION_PATH/../../../../packages/pr-kit/gate.ts" --regate
+        else
+          bun "$GITHUB_ACTION_PATH/../../../../packages/pr-kit/gate.ts" --event "$GITHUB_EVENT_PATH"
+        fi
