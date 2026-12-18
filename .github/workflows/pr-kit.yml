@@ -8,6 +8,12 @@ name: pr-kit
 on:
   pull_request_target:
     types: [opened, edited, reopened, synchronize, ready_for_review]
+  # The review bot's verdict lands after the gate ran. When its workflow ends or its verdict check finishes, re-run the gate.
+  workflow_run:
+    workflows: [Pullfrog]
+    types: [completed]
+  check_run:
+    types: [completed]
 
 permissions:
   contents: read
@@ -19,8 +25,9 @@ permissions:
 # The models come from the committed list at the head, never the body, so an edit cannot change which
 # models ran on a commit. Limit: an edit that lands after a run read the PR can leave that run's body
 # verdict on the head until the edit's own run finishes. The PR gate reads the live body at merge.
+# Any run that is not for a PR gets a group of its own: a check finishing elsewhere must never cancel a regate.
 concurrency:
-  group: pr-kit-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  group: ${{ github.event_name == 'pull_request_target' && format('pr-kit-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('pr-kit-run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
@@ -28,6 +35,7 @@ jobs:
     name: PR body contract
     # Fork and Dependabot PRs skip this check, so they never run on our runners.
     if: >-
+      github.event_name == 'pull_request_target' &&
       github.actor != 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]'
@@ -77,11 +85,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
-  # The gate of record (AojdevStudio/shared-workflows packages/pr-kit/gate.ts, vendored without its
-  # release revision line). A PR that changes a workflow, action, hook, or gate file passes only when
-  # pullfrog-approval from app 1768019 passed its exact head. It reads the PR through the API only.
+  # The gate of record, from shared-workflows templates/pr-kit-public-caller.yml. The action is the copy under
+  # vendor/shared-workflows (see SOURCE.md there), pinned by this repo's commit, because a public repo cannot use
+  # an action from a private one. A PR that changes a check definition (anything under .github, git hooks, or a path
+  # the repo lists in gateProtected) passes only after the review bot passed its exact head. It runs for every PR.
   gate:
     name: Gate of record
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -89,18 +99,26 @@ jobs:
       pull-requests: read
       checks: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: AojdevStudio/pr-kit-flow-canary/vendor/shared-workflows/.github/actions/pr-kit/gate@2a6452f4163e3ad713d17fab8d64a871ab8eb182
+
+  regate:
+    name: Re-run the gate after a review
+    # The bot's workflow ended, or its verdict check finished. Either can come first, and the check covers a verdict
+    # that landed while a gate was still running: regate waits for that run to end, then re-runs a gate that failed.
+    if: >-
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'check_run' && github.event.check_run.name == 'pullfrog-approval' && github.event.check_run.app.id == 1768019)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # One regate at a time; a newer one queues and sees every head again.
+    concurrency:
+      group: pr-kit-regate
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: AojdevStudio/pr-kit-flow-canary/vendor/shared-workflows/.github/actions/pr-kit/gate@2a6452f4163e3ad713d17fab8d64a871ab8eb182
         with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-          sparse-checkout: .claude/gate
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          no-cache: true
-          bun-version: 1.4.4
-        env:
-          HOME: ${{ runner.temp }}/setup-bun
-      - name: Gate of record
-        run: bun .claude/gate/gate.ts --event "$GITHUB_EVENT_PATH"
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+          mode: regate

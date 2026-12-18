@@ -1,0 +1,40 @@
+# The review bot's workflow, for the gate-of-record proof on this canary. The Pullfrog app (id 1768019) dispatches
+# it on the default branch for a PR review or an @pullfrog mention. The action trades this job's OIDC token for the
+# app's token and posts the verdict check `pullfrog-approval` when the console's approval check is on.
+# Model keys come from the Pullfrog console, as in the fleet's other repos; no provider key is set here.
+name: Pullfrog
+run-name: ${{ inputs.name || github.workflow }}
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        type: string
+        description: Agent prompt
+      name:
+        type: string
+        description: Run name
+
+permissions:
+  contents: read
+
+jobs:
+  pullfrog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Run agent
+        uses: pullfrog/pullfrog@4fe55647c66683c209243f2171b013c760d125a7 # v0
+        with:
+          prompt: ${{ inputs.prompt }}
+          push: disabled
+        env:
+          TMPDIR: ${{ runner.temp }}
